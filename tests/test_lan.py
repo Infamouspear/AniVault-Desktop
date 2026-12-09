@@ -304,6 +304,16 @@ def test_large_file_range_does_not_load_whole_file(vault):
     # Sparse on supported filesystems; no huge byte buffer is allocated.
     size = 2 * 1024**3 + 17
     with path.open('wb') as output:
+        import os
+        if os.name == 'nt':
+            import ctypes,msvcrt
+            from ctypes import wintypes
+            sparse=ctypes.WinDLL('kernel32',use_last_error=True).DeviceIoControl
+            sparse.argtypes=[wintypes.HANDLE,wintypes.DWORD,wintypes.LPVOID,wintypes.DWORD,
+                             wintypes.LPVOID,wintypes.DWORD,ctypes.POINTER(wintypes.DWORD),wintypes.LPVOID]
+            sparse.restype=wintypes.BOOL
+            returned=wintypes.DWORD()
+            assert sparse(msvcrt.get_osfhandle(output.fileno()),0x900C4,None,0,None,0,ctypes.byref(returned),None),ctypes.get_last_error()
         output.write(b'first')
         output.seek(size - 4)
         output.write(b'last')

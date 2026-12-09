@@ -161,6 +161,9 @@ class ScheduleState:
 
     def reconcile_notifications(self):
         snapshot = {r['media_id']:r for r in self.store.vault_titles()}
+        # Notification flag writes do not change media identity. Reuse one
+        # inventory throughout this transaction instead of invalidating it per row.
+        inventory=self.store.inventory()
         with self.db.connection:
             for row in self.db.connection.execute('SELECT * FROM airing_updates').fetchall():
                 current = snapshot.get(row['media_id'])
@@ -169,7 +172,7 @@ class ScheduleState:
                 key = (row['media_id'],row['episode'])
                 if current['fresh'] and current['eligible'] and (current['indexing_complete'] or not current['local_ids']) and not current['source_unavailable'] and current['numbering_confident'] and row['episode'] in current['missing']:
                     self.db.connection.execute('INSERT OR IGNORE INTO airing_notified VALUES(?,?)',key)
-                elif self.store.availability(*key) == 'present':
+                elif self.store.availability(*key,inventory) == 'present':
                     self.db.connection.execute('UPDATE airing_updates SET is_read=1 WHERE media_id=? AND episode=? AND is_read=0',key)
 
 

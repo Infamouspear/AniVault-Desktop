@@ -90,6 +90,16 @@ def test_arrival_resolves_notification_and_history_reads_do_not_write(vault):
     changes=db.connection.total_changes;s.history();s.history();assert db.connection.total_changes==changes
 
 
+def test_notification_flag_writes_reuse_one_inventory(vault,monkeypatch):
+    db,s,aid,item,clock=vault;refresh(vault)
+    db.connection.execute('UPDATE airing_updates SET is_read=0');db.connection.commit()
+    reads=[];original=s.inventory
+    monkeypatch.setattr(s,'inventory',lambda:reads.append(1) or original())
+    s.schedule.reconcile_notifications()
+    assert len(reads)<=2 # One summary snapshot plus one transaction snapshot, not one per event.
+    assert len(s.history(unread=True))==1
+
+
 def test_fractional_bonus_does_not_count_playback_ordinal_and_gaps_detected(vault):
     db,s,aid,item,clock=vault
     db.connection.execute("UPDATE media SET episode_label='0.25' WHERE episode=5")

@@ -54,3 +54,12 @@ Use the existing shared scheduler and bounded worker; no second HTTP budget.
 Notify Watching or explicitly Following titles only; preserve read/dismiss state.
 Update existing seasonal cards in place and expose per-entry diagnostics.
 Do not modify media files, watch history, or Scanner V2 matching rules.
+
+## Additional measured refinement before final packaging
+
+The first complete candidate passed 572 tests. Its longer profile identified a
+0.548-second first-minute airing tick: reconciliation invalidated the inventory
+cache repeatedly while only changing notification flags. Reuse one media snapshot
+for that transaction, then repeat the final comparison and full suite. The Windows
+large-range test also spent 235 seconds creating its temporary 2 GiB file; mark
+that generated fixture sparse on NTFS, retaining its logical size and range checks.
