@@ -107,4 +107,5 @@ def health(db,scope='normal'):
         item=safe_json(r['metadata_json'])
         art.append(artwork_status(item))
     ids=[r['anilist_id'] for r in active if r['anilist_id']]
-    return {'active':len(active),'unmatched':sum(not r['anilist_id'] for r in active),'ambiguous':sum(source_state(db,r['id'])['state']=='Needs Review' for r in active),'missing_artwork':sum(a not in {'Available','Manual artwork'} for a in art),'suspected_duplicates':len(ids)-len(set(ids)),'missing_sources':sum(r['availability']=='Missing' for r in rows),'unavailable_sources':sum(r['availability']=='Source unavailable' for r in rows),'retired':sum(not r['active'] for r in rows)}
+    needs_review={r[0] for r in db.connection.execute("SELECT anime_id FROM scan_sources WHERE state='Needs Review'")}
+    return {'active':len(active),'unmatched':sum(not r['anilist_id'] for r in active),'ambiguous':sum(r['id'] in needs_review for r in active),'missing_artwork':sum(a not in {'Available','Manual artwork'} for a in art),'suspected_duplicates':len(ids)-len(set(ids)),'missing_sources':sum(r['availability']=='Missing' for r in rows),'unavailable_sources':sum(r['availability']=='Source unavailable' for r in rows),'retired':sum(not r['active'] for r in rows)}

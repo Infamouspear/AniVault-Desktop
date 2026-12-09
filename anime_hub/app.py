@@ -858,6 +858,14 @@ class Window(MetadataQueueMixin,ScannerReviewMixin,AiringUpdatesMixin,HubMixin,L
         if handler and not self._closing: handler[1](error)
     def _submit_discover_job(self,key,operation,on_success,on_failure,priority=False):
         if self._closing:return
+        if key=='airing-updates':
+            # Airing waits for the same shared API budget without holding the
+            # single discovery queue. At most one is submitted by the busy guard.
+            worker=AniListWorker(operation);self._discover_workers.add(worker)
+            worker.succeeded.connect(lambda value:on_success(value) if not self._closing else None)
+            worker.failed.connect(lambda error:on_failure(error) if not self._closing else None)
+            worker.finished.connect(lambda:self._discover_workers.discard(worker))
+            worker.finished.connect(worker.deleteLater);worker.start();return
         self._discover_queue_handlers[key]=(on_success,on_failure)
         self._discover_queue_worker.submit(key,operation,priority)
 
@@ -2410,8 +2418,6 @@ class Window(MetadataQueueMixin,ScannerReviewMixin,AiringUpdatesMixin,HubMixin,L
             popular=discovery_filter(popular_raw)
             currently=discovery_filter(currently_raw)
             item_map={int(item["id"]):item for item in current+trending+popular+currently+upcoming}
-            latest_updates={}
-            for notice in self.airing_updates.history():latest_updates.setdefault(notice["media_id"],notice)
             preview_count=max(4,max(self.width()-280,700)//240)
             next_season,next_year=next_anime_season(season,year)
             specs={"Trending Now":(season,year,None,"TRENDING_DESC"),
@@ -2433,11 +2439,6 @@ class Window(MetadataQueueMixin,ScannerReviewMixin,AiringUpdatesMixin,HubMixin,L
                     anilist_id=int(item["id"]); row=by_anilist.get(anilist_id)
                     card=SeasonCard(item,row is not None,self._load_remote_artwork,compact=True);self._register_status_card(card,'normal',self.db.entity_key_for_anime(row['id']) if row else 'anilist:'+str(item['id']))
                     card.clicked.connect(lambda value,local_rows=by_anilist,items=item_map:self.show_detail(local_rows[value]["id"]) if value in local_rows else self.show_remote_anilist(items[value]))
-                    notice=latest_updates.get(anilist_id)
-                    indicator=('Up to Date' if notice['availability']=='present' else 'May Be Missing Episode '+str(notice['episode']) if notice['availability']=='missing' else 'New Episode Aired') if notice else ''
-                    followed='In your vault' if anilist_id in by_anilist else ''
-                    if indicator or followed:
-                        card.secondary.setText(' · '.join(filter(None,(followed,indicator or card.secondary.text()))));card.secondary.setToolTip(card.secondary.text())
                     self._add_airing_card_menu(card,item)
                     cards.append(card)
                 section_layout.addWidget(ResponsiveSeasonGrid(cards,context=heading)); outer.addWidget(section_widget); self._schedule_airing_reflow()

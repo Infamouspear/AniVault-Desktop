@@ -2,7 +2,7 @@
 import time
 from datetime import datetime, timezone
 from PySide6.QtCore import QTimer, Qt
-from PySide6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QScrollArea, QCheckBox, QComboBox, QFrame
+from PySide6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QScrollArea, QCheckBox, QComboBox, QFrame, QMenu
 from .airing_updates import AiringUpdates, fetch_vault_airing, availability_text
 from .organization import metadata, display_title
 
@@ -14,7 +14,7 @@ class AiringUpdatesMixin:
         self._airing_check_after = 0
         self._airing_check_message = 'Checks official airing times, not confirmed download availability.'
         self._airing_auto_timer = QTimer(self)
-        self._airing_auto_timer.timeout.connect(self.check_airing_updates)
+        self._airing_auto_timer.timeout.connect(self._airing_tick)
         self._configure_airing_timer()
         self._refresh_airing_bell()
         QTimer.singleShot(15000, lambda: self.check_airing_updates() if not self._closing and self.db.setting('airing_auto', '1') == '1' else None)
@@ -22,13 +22,25 @@ class AiringUpdatesMixin:
     def _configure_airing_timer(self):
         try: minutes = max(15, min(1440, int(self.db.setting('airing_interval', '60'))))
         except ValueError: minutes = 60
-        self._airing_auto_timer.setInterval(minutes*60000)
+        self._airing_auto_timer.setInterval(60000)
         if self.db.setting('airing_auto', '1') == '1': self._airing_auto_timer.start()
         else: self._airing_auto_timer.stop()
 
+    def _airing_tick(self):
+        if self._closing:return
+        self.airing_updates.schedule.reconcile_notifications()
+        self._refresh_airing_card_markers();self._refresh_airing_bell()
+        try:
+            interval=max(15,min(1440,int(self.db.setting('airing_interval','60'))))*60
+            last=int(self.db.setting('airing_last_check','0'))
+        except ValueError:interval,last=3600,0
+        now=int(time.time())
+        due=self.db.connection.execute('SELECT MIN(airing_at) FROM airing_schedule_entries WHERE verified=1 AND airing_at>? AND airing_at<=?',(last,now-30)).fetchone()[0]
+        if now<last or now-last>=interval or due:self.check_airing_updates()
+
     def _refresh_airing_bell(self):
         if not hasattr(self, 'airing_updates'): return
-        count = sum(r['availability']=='missing' for r in self.airing_updates.vault_titles())
+        count = len({r['media_id'] for r in self.airing_updates.history(unread=True)})
         from .icons import outline_icon
         self.airing_bell.setIcon(outline_icon('bell', bool(count)))
         self.airing_bell.setText(str(count) if count else '')
@@ -44,7 +56,13 @@ class AiringUpdatesMixin:
         if now < max(self._airing_check_after, self._discover_cooldown_until):
             if manual: self.statusBar().showMessage('Please wait before checking airing updates again.', 4000)
             return
-        identifiers = list(self.airing_updates.local_titles())
+        local=self.airing_updates.local_titles()
+        candidates=self.airing_updates.candidates()
+        identifiers=list(dict.fromkeys(list(local)+list(candidates)))
+        if not manual:
+            states={r['media_id']:r['checked_at'] for r in self.db.connection.execute('SELECT media_id,checked_at FROM airing_schedule_state')}
+            identifiers=[i for i in identifiers if i in candidates or now-states.get(i,0)>=86400]
+        source_paths={i:[r['root_path'] for r,_ in local.get(i,[])] for i in identifiers}
         self._refresh_airing_bell()
         if not identifiers:
             self._airing_check_message = 'No identified anime in your normal vault. Match a title to AniList to check its airing status.'
@@ -58,7 +76,9 @@ class AiringUpdatesMixin:
             self._airing_check_busy = False
             prior_blocked=self.airing_updates.blocked_ids()
             self.airing_updates.apply_catalog(result['catalog'])
+            self.airing_updates.schedule.success(result.get('identifiers',identifiers),result['schedules'],result.get('checked_at',int(time.time())),result.get('after',after),result.get('unavailable',()))
             added = self.airing_updates.ingest(result['schedules'])
+            self.airing_updates.schedule.reconcile_notifications()
             self._library_cache_dirty=True
             self._refresh_airing_card_markers()
             if self.airing_updates.blocked_ids()-prior_blocked:
@@ -72,22 +92,75 @@ class AiringUpdatesMixin:
             self.statusBar().showMessage(self._airing_check_message, 5000)
         def failed(error):
             self._airing_check_busy = False
-            retry = getattr(error, 'retry_after', None)
+            retry = max(int(getattr(error, 'retry_after', 0) or 0),int(getattr(error,'retry_at',0) or 0)-int(time.time()))
             if getattr(error,'status_code',None)==429:self._discover_cooldown_until=max(self._discover_cooldown_until,time.time()+int(retry or 60))
             self._airing_check_after = int(time.time()) + max(300, int(retry or 0))
+            self.airing_updates.schedule.failure(identifiers,int(time.time()),self._airing_check_after,error)
+            self._refresh_airing_card_markers();self._refresh_airing_bell()
             self._airing_check_message = 'Airing check unavailable. Your saved notifications are preserved. Try again later.'
             if self.current_view == 'airing_updates': self.show_airing_updates()
             self.statusBar().showMessage(self._airing_check_message, 6000)
         try:last=int(self.db.setting('airing_last_check',str(now)))
         except ValueError:last=now
-        after=max(0,min(now-30*86400,last-2*86400))
-        self._submit_discover_job('airing-updates', lambda: fetch_vault_airing(identifiers, now, after=after), loaded, failed)
+        after=max(0,min(now-90*86400,last-2*86400))
+        def fetch():
+            from pathlib import Path
+            from .anilist_transport import request_context
+            # Manual force bypasses stale cache, never the shared budget/backoff.
+            with request_context(force=bool(manual)):
+                result=fetch_vault_airing(identifiers,now,after=after)
+            result['unavailable']=[i for i,paths in source_paths.items() if any(not Path(p).is_dir() for p in paths)]
+            return result
+        self._submit_discover_job('airing-updates', fetch, loaded, failed)
 
-    def _airing_follow_button(self, item):return None
+    def _airing_follow_button(self, item):
+        if not self.airing_updates.allowed(item):return None
+        button=QPushButton();button.setObjectName('airingFollow')
+        def refresh():
+            row=self.db.connection.execute('SELECT enabled FROM airing_follows WHERE media_id=?',(item['id'],)).fetchone()
+            button.setText('Unfollow airing' if row and row[0] else 'Follow airing')
+        def toggle():
+            self.airing_updates.set_follow(item,button.text()=='Follow airing');refresh()
+            self._refresh_airing_bell()
+        button.clicked.connect(toggle);refresh();return button
 
-    def _add_airing_follow_menu(self, menu, item, scope):pass
+    def _add_airing_follow_menu(self, menu, item, scope):
+        if scope!='normal' or not self.airing_updates.allowed(item):return
+        row=self.db.connection.execute('SELECT enabled FROM airing_follows WHERE media_id=?',(item['id'],)).fetchone()
+        enabled=bool(row and row[0]);action=menu.addAction('Unfollow airing' if enabled else 'Follow airing')
+        action.triggered.connect(lambda:self.airing_updates.set_follow(item,not enabled))
 
-    def _add_airing_card_menu(self, card, item):pass
+    def _add_airing_card_menu(self, card, item):
+        card.setProperty('airingMediaId',item['id'])
+        card.setProperty('airingBaseText',card.secondary.text())
+        self._update_season_airing_card(card)
+        card.setContextMenuPolicy(Qt.CustomContextMenu)
+        def context(position):
+            menu=QMenu(card);self._add_airing_follow_menu(menu,item,'normal')
+            menu.exec(card.mapToGlobal(position))
+        card.customContextMenuRequested.connect(context)
+
+    def _update_season_airing_card(self,card,snapshot=None):
+        identifier=card.property('airingMediaId')
+        if not identifier:return
+        snapshot=snapshot or {r['media_id']:r for r in self.airing_updates.vault_titles()}
+        record=snapshot.get(identifier)
+        if record:
+            card.secondary.setText(record['status']);card.secondary.setToolTip(self._airing_diagnostics(record))
+        else:
+            card.secondary.setText(card.property('airingBaseText') or '')
+            card.secondary.setToolTip('')
+
+    @staticmethod
+    def _airing_diagnostics(record):
+        checked=datetime.fromtimestamp(record['checked_at']).astimezone().isoformat() if record['checked_at'] else 'Never'
+        next_episode=record['next_episode']
+        return ('Local releases: '+', '.join(map(str,record['local_ids']))+'\nAniList: '+str(record['media_id'])+
+                '\nExternal: '+record['external_status']+'\nLatest verified: '+str(record['episode'])+
+                '\nNext schedule: '+str(next_episode)+'\nLatest indexed: '+str(record['local_latest'])+
+                '\nMissing: '+str(record['missing'])+'\nLast success: '+checked+
+                '\nFresh: '+str(record['fresh'])+'\nLast error: '+record['error']+
+                '\nNotification: '+record['notification_reason'])
 
     def _decorate_airing_card(self, card, identifiers, scope, snapshot=None):
         badge=getattr(card,'_airing_badge',None)
@@ -112,7 +185,7 @@ class AiringUpdatesMixin:
             for ref in references:
                 card=ref()
                 if card is None or not isValid(card) or id(card) in seen:continue
-                seen.add(id(card));ids=card.property('franchiseLocalIds') or ([card.anime_id] if hasattr(card,'anime_id') else [])
+                seen.add(id(card));self._update_season_airing_card(card,snapshot);ids=card.property('franchiseLocalIds') or ([card.anime_id] if hasattr(card,'anime_id') else [])
                 if ids:self._decorate_airing_card(card,ids,scope,snapshot)
 
     def show_airing_updates(self):
@@ -138,10 +211,13 @@ class AiringUpdatesMixin:
             elif (item.get('coverImage') or {}).get('large'):self._load_remote_artwork(item['coverImage']['large'],art,42,60,'normal')
             copy=QVBoxLayout();name=QLabel(display_title(item));name.setTextFormat(Qt.PlainText);name.setWordWrap(True);name.setStyleSheet('font-weight:600');copy.addWidget(name)
             local=f"{record['local_count']} local files"+(f" · latest numbered episode: {record['local_latest']}" if record['local_latest'] else '')
-            text=availability_text(record['availability'],record['episode']) if record['episode'] else 'No recent aired episode data yet.'
+            text=record['status']
             if record['episode']:text=f"Episode {record['episode']} has aired. "+text
-            detail=QLabel(local+'\n'+text);detail.setObjectName('muted');detail.setWordWrap(True);copy.addWidget(detail);line.addLayout(copy,1)
-            button=QPushButton('Open title');button.clicked.connect(lambda _,r=record:self.show_detail(r['local_ids'][0]));line.addWidget(button);rows.addWidget(card)
+            detail=QLabel(local+'\n'+text);detail.setObjectName('muted');detail.setWordWrap(True);detail.setToolTip(self._airing_diagnostics(record));copy.addWidget(detail);line.addLayout(copy,1)
+            button=QPushButton('Open title');button.clicked.connect(lambda _,r=record:self.show_detail(r['local_ids'][0]) if len(r['local_ids'])==1 else self.show_library_franchise(list(r['local_ids'])) if r['local_ids'] else self.show_remote_anilist(r['item']));line.addWidget(button)
+            follow=self._airing_follow_button(item)
+            if follow:line.addWidget(follow)
+            rows.addWidget(card)
         scroll.setWidget(body);outer.addWidget(scroll,1);self.replace(page);self._refresh_airing_bell()
 
     def _airing_settings(self, layout):

@@ -92,8 +92,8 @@ def test_simple_vault_list_without_watching_or_following(window,tmp_path,monkeyp
     assert 11 in w.airing_updates.candidates()
     w.show_airing_updates();page=w.stack.currentWidget()
     assert any('Shared 11' in x.text() for x in page.findChildren(QLabel))
-    assert not any('Mark all' in b.text() or 'Follow' in b.text() for b in page.findChildren(QPushButton))
-    w.airing_updates.ingest([schedule(11,8)],1000);w._refresh_airing_bell();assert w.airing_bell.text()=='1'
+    assert any('Follow airing' in b.text() for b in page.findChildren(QPushButton))
+    w.airing_updates.ingest([schedule(11,8)],1000);w._refresh_airing_bell();assert w.airing_bell.text()=='' # Neither Watching nor explicitly Following
     w.show_airing_updates();assert any('Episode 8 has aired' in x.text() for x in w.stack.currentWidget().findChildren(QLabel))
     captured={};monkeypatch.setattr(w,'_submit_discover_job',lambda key,op,ok,fail:captured.update(ok=ok,fail=fail))
     w.check_airing_updates(True);assert w._airing_check_busy
@@ -111,7 +111,7 @@ def test_simple_vault_list_without_watching_or_following(window,tmp_path,monkeyp
 
 def test_marker_scope_and_no_follow_controls(window):
     w,qt,aid,*_=window;w.db.set_metadata(aid,11,{**remote(11),'status':'RELEASING'})
-    w.show_detail(aid);assert not w.stack.currentWidget().findChild(QPushButton,'airingFollow')
+    w.show_detail(aid);assert w.stack.currentWidget().findChild(QPushButton,'airingFollow')
     w.show_library(view_mode='Posters');QTest.qWait(100)
     card=next(c for c in w.stack.currentWidget().findChildren(Card) if c.anime_id==aid)
     assert card.findChild(QLabel,'airingBadge').text()=='Airing'
@@ -233,8 +233,8 @@ def test_catalog_transition_and_finished_exclusion(updates):
 
 def test_no_discover_only_follow_in_vault_list(updates):
     db,s=updates;s.set_follow({**remote(500),'status':'RELEASING'},True)
-    assert 500 not in s.candidates()
-    assert {r['media_id'] for r in s.vault_titles()}=={91}
+    assert 500 in s.candidates() # Explicit Follow is independent of vault membership
+    assert {r['media_id'] for r in s.vault_titles()}=={91,500}
 
 
 def test_status_refresh_queries_all_vault_ids_and_only_schedules_airing():
@@ -245,7 +245,7 @@ def test_status_refresh_queries_all_vault_ids_and_only_schedules_airing():
         if 'after' not in variables:return {'Page':{'media':[{**remote(91),'status':'RELEASING'},remote(92)]}}
         return {'Page':{'pageInfo':{'hasNextPage':False},'airingSchedules':[schedule()]}}
     result=fetch_vault_airing([91,92],1000,request=request)
-    assert calls[0]=={'ids':[91,92]} and calls[1]['ids']==[91]
+    assert calls[0]=={'ids':[91,92]} and calls[1]['ids']==[91,92] # Finished schedules can still reveal missing episodes
     assert len(result['catalog'])==2 and len(result['schedules'])==1
 
 

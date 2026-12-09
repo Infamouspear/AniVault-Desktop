@@ -172,14 +172,18 @@ def review_rows(db,scope='normal'):
     if scope not in {'normal','restricted'} or (scope=='restricted' and db.setting('restricted_unlocked','0')!='1'):return []
     result=[]
     missing=dict(db.connection.execute('SELECT anime_id,SUM(present=0) FROM media GROUP BY anime_id'))
+    states={r['anime_id']:dict(r) for r in db.connection.execute('SELECT * FROM scan_sources')}
+    file_matches={}
+    for media in db.connection.execute('SELECT f.*,m.path,m.anime_id FROM scan_file_matches f JOIN media m ON m.id=f.media_id'):
+        file_matches.setdefault(media['anime_id'],[]).append(media)
     for row in db.anime_list(include_retired=True):
         if db.anime_scope(row,fresh=False)!=scope:continue
-        state=source_state(db,row['id']);item=safe_json(row['metadata_json'])
+        state=states.get(row['id'],{'method':'legacy','state':'Unmatched','report':'{}','locked':0});item=safe_json(row['metadata_json'])
         result.append({'anime_id':row['id'],'media_id':None,'title':row['parsed_search_title'] or row['title'],'source':row['root_path'],'season':row['detected_season'],'count':row['media_count'],'state':state['state'] if state['method']!='legacy' or state.get('updated') else 'Existing match' if row['anilist_id'] else 'Unmatched','item':item,'report':safe_json(state['report']),'locked':state['locked'],'anilist_id':row['anilist_id']})
         if not row['active'] or row['availability']=='Source unavailable' or missing.get(row['id']):
             result[-1]['state']='Retired source' if not row['active'] else row['availability'] if row['availability']=='Source unavailable' else 'Missing source'
             result[-1]['report']={**result[-1]['report'],'reason':str(missing.get(row['id'],0))+' unavailable indexed files were retained, including their user data.'}
-        for media in db.connection.execute('SELECT f.*,m.path FROM scan_file_matches f JOIN media m ON m.id=f.media_id WHERE m.anime_id=?',(row['id'],)):
+        for media in file_matches.get(row['id'],[]):
             result.append({'anime_id':row['id'],'media_id':media['media_id'],'format_hint':media['format_hint'],'title':media['parsed_title'],'source':media['path'],'season':None,'count':1,'state':media['state'],'item':safe_json(media['metadata_json']),'report':safe_json(media['report']),'locked':media['locked'],'anilist_id':media['anilist_id']})
     return result
 
