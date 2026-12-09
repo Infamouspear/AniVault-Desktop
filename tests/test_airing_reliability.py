@@ -119,6 +119,14 @@ def test_finished_incomplete_collection_still_has_missing_event(vault):
     assert r['external_status']=='FINISHED'
 
 
+def test_finished_catalog_gaps_without_air_dates_are_not_invented_notifications(vault):
+    db,s,aid,item,clock=vault
+    db.set_metadata(aid,91,{**item,'status':'FINISHED'})
+    r=refresh(vault,[])
+    assert r['catalog_missing']==[11,12] and r['episode'] is None
+    assert 'air dates unverified' in r['status'] and not s.history(unread=True)
+
+
 def test_range_like_parent_name_does_not_poison_numbering(vault):
     db,s,aid,item,clock=vault
     db.connection.execute("UPDATE media SET path=replace(path,'S01E','E12-13/S01E')")

@@ -125,6 +125,11 @@ class ScheduleState:
         highest=max(known,default=0)
         covered=bool(aired and numbers and len({n for n in known if 1<=n<=highest})==highest)
         eligible, reason = self.eligible(identifier)
+        # A completed catalog can identify collection gaps without supplying
+        # historical air dates. Keep that evidence distinct from dated events.
+        catalog_missing=[]
+        if item.get('status')=='FINISHED' and type(total) is int and 0<total<=100000 and not ambiguous:
+            catalog_missing=[n for n in range(1,total+1) if n not in numbers]
         if unavailable:
             status, availability = 'Local source unavailable', 'unavailable'
         elif ambiguous:
@@ -132,6 +137,8 @@ class ScheduleState:
         elif missing:
             availability = 'missing'
             status = 'Episode '+', '.join(map(str, missing))+' missing'
+        elif catalog_missing:
+            status='Completed catalog: episodes '+', '.join(map(str,catalog_missing[:6]))+('…' if len(catalog_missing)>6 else '')+' not indexed · air dates unverified'
         elif not fresh:
             status = 'Schedule unavailable' if state and state['error'] else 'Unable to verify latest episode'
         elif not indexed or not covered:
@@ -145,7 +152,7 @@ class ScheduleState:
                        ' · awaiting fresh schedule' if not fresh else ' · indexing incomplete' if members and not indexed else
                        ' · missing aired episodes; deduplicated in history' if missing else ' · no verified missing episodes')
         return dict(media_id=identifier,item=item,local_ids=tuple(r['id'] for r,_ in members),
-                    episode=latest,availability=availability,missing=missing,local_count=len(inventory.get(identifier,[])),
+                    episode=latest,availability=availability,missing=missing,catalog_missing=catalog_missing,local_count=len(inventory.get(identifier,[])),
                     local_latest=max(numbers,default=None),status=status,badge='New ep '+str(max(missing)) if missing and not ambiguous and not unavailable else 'Airing',
                     fresh=fresh,checked_at=checked,error=state['error'] if state else '',
                     external_status=item.get('status','UNKNOWN'),next_episode=dict(future[0]) if future else None,

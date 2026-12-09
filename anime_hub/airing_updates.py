@@ -123,7 +123,7 @@ class AiringUpdates:
         inventory=self.inventory();local=self.local_titles();result=[]
         for identifier,item in self.candidates().items():
             record=self.schedule.summary(identifier,item,local.get(identifier,[]),inventory,now)
-            if item.get('status')=='FINISHED' and record['fresh'] and not record['missing']:continue
+            if item.get('status')=='FINISHED' and record['status']=='Up to Date':continue
             result.append(record)
         result.sort(key=lambda r:(not r['eligible'],r['availability']!='missing',str(r['item'].get('title') or {}).casefold()))
         self._vault_cache=(self.db.change_stamp(),now,result)
