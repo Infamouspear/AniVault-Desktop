@@ -177,3 +177,19 @@ def test_background_callback_updates_season_text_without_reopening(window,monkey
     captured['ok']({'catalog':[item],'schedules':[schedule(11,11,int(time.time())-10)]})
     assert '11 missing' in card.secondary.text() and w.current_view=='airing'
     card.deleteLater()
+
+
+def test_open_vault_freshness_ages_even_with_automatic_network_checks_off(window,monkeypatch):
+    from PySide6.QtWidgets import QLabel
+    w,qt,aid,*_=window;clock=[int(time.time())]
+    monkeypatch.setattr('anime_hub.airing_updates.time.time',lambda:clock[0])
+    item={**remote(11),'status':'RELEASING'};w.db.set_metadata(aid,11,item)
+    w.db.connection.execute("UPDATE anime SET last_successful_scan='2026-12-09' WHERE id=?",(aid,));w.db.connection.commit()
+    rows=[schedule(11,1,clock[0]-10)]
+    w.airing_updates.schedule.success([11],rows,clock[0],clock[0]-86400);w.airing_updates.ingest(rows,clock[0])
+    w.db.set_setting('airing_auto',0);w._configure_airing_timer();w.show_airing_updates()
+    label=next(l for l in w.stack.currentWidget().findChildren(QLabel) if l.property('airingVaultMediaId')==11)
+    assert 'Up to Date' in label.text()
+    clock[0]+=7201;calls=[];monkeypatch.setattr(w,'check_airing_updates',lambda *a:calls.append(a))
+    w._airing_tick()
+    assert 'Up to Date' not in label.text() and 'Unable to verify' in label.text() and not calls

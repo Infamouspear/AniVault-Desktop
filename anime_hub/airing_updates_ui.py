@@ -23,13 +23,14 @@ class AiringUpdatesMixin:
         try: minutes = max(15, min(1440, int(self.db.setting('airing_interval', '60'))))
         except ValueError: minutes = 60
         self._airing_auto_timer.setInterval(60000)
-        if self.db.setting('airing_auto', '1') == '1': self._airing_auto_timer.start()
-        else: self._airing_auto_timer.stop()
+        # Freshness labels must age even when automatic network checks are off.
+        self._airing_auto_timer.start()
 
     def _airing_tick(self):
         if self._closing:return
         self.airing_updates.schedule.reconcile_notifications()
         self._refresh_airing_card_markers();self._refresh_airing_bell()
+        if self.db.setting('airing_auto','1')!='1':return
         try:
             interval=max(15,min(1440,int(self.db.setting('airing_interval','60'))))*60
             last=int(self.db.setting('airing_last_check','0'))
@@ -179,6 +180,14 @@ class AiringUpdatesMixin:
 
     def _refresh_airing_card_markers(self):
         snapshot={r['media_id']:r for r in self.airing_updates.vault_titles()}
+        page=self.stack.currentWidget()
+        if page:
+            for label in page.findChildren(QLabel):
+                identifier=label.property('airingVaultMediaId')
+                if not identifier:continue
+                record=snapshot.get(identifier)
+                label.setText(self._airing_row_text(record) if record else 'No longer monitored in your vault.')
+                label.setToolTip(self._airing_diagnostics(record) if record else '')
         seen=set()
         from shiboken6 import isValid
         for (scope,key),references in self._status_card_refs.items():
@@ -187,6 +196,13 @@ class AiringUpdatesMixin:
                 if card is None or not isValid(card) or id(card) in seen:continue
                 seen.add(id(card));self._update_season_airing_card(card,snapshot);ids=card.property('franchiseLocalIds') or ([card.anime_id] if hasattr(card,'anime_id') else [])
                 if ids:self._decorate_airing_card(card,ids,scope,snapshot)
+
+    @staticmethod
+    def _airing_row_text(record):
+        local=f"{record['local_count']} local files"+(f" · latest numbered episode: {record['local_latest']}" if record['local_latest'] else '')
+        text=record['status']
+        if record['episode']:text=f"Episode {record['episode']} has aired. "+text
+        return local+'\n'+text
 
     def show_airing_updates(self):
         if self._is_restricted_view():return
@@ -210,10 +226,7 @@ class AiringUpdatesMixin:
                 art.setPixmap(QPixmap(cover).scaled(42,60,Qt.KeepAspectRatio,Qt.SmoothTransformation))
             elif (item.get('coverImage') or {}).get('large'):self._load_remote_artwork(item['coverImage']['large'],art,42,60,'normal')
             copy=QVBoxLayout();name=QLabel(display_title(item));name.setTextFormat(Qt.PlainText);name.setWordWrap(True);name.setStyleSheet('font-weight:600');copy.addWidget(name)
-            local=f"{record['local_count']} local files"+(f" · latest numbered episode: {record['local_latest']}" if record['local_latest'] else '')
-            text=record['status']
-            if record['episode']:text=f"Episode {record['episode']} has aired. "+text
-            detail=QLabel(local+'\n'+text);detail.setObjectName('muted');detail.setWordWrap(True);detail.setToolTip(self._airing_diagnostics(record));copy.addWidget(detail);line.addLayout(copy,1)
+            detail=QLabel(self._airing_row_text(record));detail.setProperty('airingVaultMediaId',record['media_id']);detail.setObjectName('muted');detail.setWordWrap(True);detail.setToolTip(self._airing_diagnostics(record));copy.addWidget(detail);line.addLayout(copy,1)
             button=QPushButton('Open title');button.clicked.connect(lambda _,r=record:self.show_detail(r['local_ids'][0]) if len(r['local_ids'])==1 else self.show_library_franchise(list(r['local_ids'])) if r['local_ids'] else self.show_remote_anilist(r['item']));line.addWidget(button)
             follow=self._airing_follow_button(item)
             if follow:line.addWidget(follow)
