@@ -285,6 +285,12 @@ def test_real_window_edition_selector_and_statistics(tmp_path,monkeypatch):
         assert window.db.editions.chosen(gid)==a
         dialog=EditionDialog(window,gid);assert dialog.list.count()==2;dialog.close()
         mapping=MappingDialog(window,gid,b);assert mapping.table.rowCount()==13;mapping.close()
+        window.db.set_watched(window.db.media(a)[0]['id'],True)
+        window._library_cache_dirty=True;window.show_library(view_mode='Individual Titles');QTest.qWait(30)
+        cards=window.stack.currentWidget().findChildren(app.Card);assert len(cards)==1
+        card=cards[0]
+        assert not card._poster_art.geometry().intersects(card.title_label.geometry())
+        assert card.findChild(QLabel,'editionCardInfo').geometry().bottom()<card.height()
         _,_,_,data=window._dashboard_data()
         assert data['indexed']==13 and data['physical_episode_files']==26 and data['editions_owned']==2
         window.show_statistics();QTest.qWait(30)

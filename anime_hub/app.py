@@ -397,13 +397,15 @@ class Card(QFrame):
         self.set_favorite(self._favorite)
         self.status_label=text_slot(lay,'muted',20);self.set_manual_status(manual_status)
         if 'edition_count' in row.keys() and row['edition_count']>1:
+            lay.setSpacing(1)
             from .editions_ui import group_size_text
             edition_label=QLabel(f"{row['edition_count']} editions · {group_size_text(dict(row))}")
-            edition_label.setObjectName('editionCardInfo');edition_label.setFixedHeight(18);lay.addWidget(edition_label)
+            edition_label.setObjectName('editionCardInfo');edition_label.setFixedHeight(16);lay.addWidget(edition_label)
         if next_episode:
             footer=footer_slot(lay)
             box=QHBoxLayout(footer);box.setContentsMargins(0,0,0,0);button=QPushButton(f"Continue Episode {next_episode}");button.setFixedHeight(28);button.setStyleSheet('padding:3px 7px');button.clicked.connect(lambda:self.continue_clicked.emit(self.anime_id));box.addWidget(button)
         bar=QProgressBar();bar.setRange(0,max(episodes,1));bar.setValue(watched);bar.setTextVisible(False);bar.setFixedHeight(3);bar.setVisible(0<watched<episodes);lay.addWidget(bar);card_input(self)
+        if 'edition_count' in row.keys() and row['edition_count']>1:bar.setStyleSheet('min-height:3px;max-height:3px')
     def paintEvent(self,event):
         super().paintEvent(event)
         if self._poster_path:
