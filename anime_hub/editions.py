@@ -134,7 +134,7 @@ class Editions:
                 row=dict(row);members[row['id']]=row;by_group[row['group_id']].append(row)
             for row in c.execute('SELECT * FROM edition_episodes ORDER BY sequence'):
                 episodes[row['group_id']][row['episode_key']]=dict(row)
-            for row in c.execute('SELECT * FROM edition_episode_links'):links[row['media_id']].append(dict(row))
+            for row in c.execute("SELECT l.* FROM edition_episode_links l JOIN media m ON m.id=l.media_id JOIN edition_members e ON e.anime_id=m.anime_id AND e.group_id=l.group_id WHERE m.kind='episode'"):links[row['media_id']].append(dict(row))
             for row in c.execute('SELECT m.*,e.group_id FROM media m JOIN edition_members e ON e.anime_id=m.anime_id'):files[row['group_id']].append(dict(row))
         result=dict(groups=groups,members=members,by_group=by_group,episodes=episodes,links=links,files=files)
         self._cache=(stamp,result);return result
@@ -369,7 +369,7 @@ class Editions:
             limit=max(eps[k]['sequence'] for k in keys)
             earlier={k for k,e in eps.items() if e['sequence']<=limit}
             by_key=defaultdict(list)
-            for r in self.db.connection.execute('SELECT l.*,m.anime_id FROM edition_episode_links l JOIN media m ON m.id=l.media_id WHERE l.group_id=?',(group['id'],)):
+            for r in self.db.connection.execute("SELECT l.*,m.anime_id FROM edition_episode_links l JOIN media m ON m.id=l.media_id WHERE l.group_id=? AND m.kind='episode' AND m.present=1",(group['id'],)):
                 if r['anime_id']==row['anime_id']:by_key[r['episode_key']].append(r['media_id'])
             if all(len(by_key[k])==1 for k in earlier):
                 keys=earlier;ids.update(by_key[k][0] for k in earlier)
@@ -379,7 +379,7 @@ class Editions:
             for key in keys:
                 # A manually split logical episode is complete only after all of
                 # its pieces in this physical edition have actually completed.
-                pieces=self.db.connection.execute('SELECT m.watched,m.watched_at FROM edition_episode_links l JOIN media m ON m.id=l.media_id WHERE l.group_id=? AND l.episode_key=? AND m.anime_id=?',(group['id'],key,row['anime_id'])).fetchall()
+                pieces=self.db.connection.execute("SELECT m.watched,m.watched_at FROM edition_episode_links l JOIN media m ON m.id=l.media_id WHERE l.group_id=? AND l.episode_key=? AND m.anime_id=? AND m.kind='episode'",(group['id'],key,row['anime_id'])).fetchall()
                 prior=eps[key];reset=prior['watched_at'] if not prior['watched'] else None
                 done=bool(watched and (prior['watched'] or (pieces and all(r[0] and (not reset or (r[1] and r[1]>=reset)) for r in pieces))))
                 stamp=at if done or not watched else reset
@@ -469,7 +469,7 @@ class Editions:
         return True
 
     def _seed_progress(self,gid):
-        rows=self.db.connection.execute('SELECT l.episode_key,m.anime_id,MIN(m.watched) done,MIN(COALESCE(m.watched_at,\'\')) oldest,MAX(m.watched_at) stamp FROM edition_episode_links l JOIN media m ON m.id=l.media_id WHERE l.group_id=? GROUP BY l.episode_key,m.anime_id',(gid,)).fetchall()
+        rows=self.db.connection.execute("SELECT l.episode_key,m.anime_id,MIN(m.watched) done,MIN(COALESCE(m.watched_at,'')) oldest,MAX(m.watched_at) stamp FROM edition_episode_links l JOIN media m ON m.id=l.media_id JOIN edition_members e ON e.anime_id=m.anime_id AND e.group_id=l.group_id WHERE l.group_id=? AND m.kind='episode' GROUP BY l.episode_key,m.anime_id",(gid,)).fetchall()
         states={r['episode_key']:dict(r) for r in self.db.connection.execute('SELECT * FROM edition_episodes WHERE group_id=?',(gid,))}
         for row in rows:
             state=states[row['episode_key']];reset=state['watched_at'] if not state['watched'] else None

@@ -383,3 +383,17 @@ def test_unknown_edition_file_sizes_are_not_reported_as_zero(editions):
     db.connection.execute('UPDATE media SET size_bytes=NULL');db.connection.commit()
     assert group_size_text(db.anime(gid))=='Size unknown'
     assert files_size_text(db.editions.files(gid))=='Size unknown'
+
+
+def test_alternate_revision_does_not_become_a_required_split_piece(editions):
+    db,a,b,path=editions;gid=db.editions.link(a,b,equivalent=True)
+    old=db.media(b)[0]
+    db.connection.execute("UPDATE media SET kind='alternate' WHERE id=?",(old['id'],))
+    newer=Path(db.anime(b)['root_path'])/'Episode 01v2.mkv';newer.write_bytes(b'revision')
+    db.upsert_media(b,SimpleNamespace(path=newer,kind='episode',season=1,episode=1,episode_label='1'))
+    db.connection.commit();db.editions.reconcile()
+    current=next(r for r in db.media(b) if r['path']==str(newer))
+    assert not db.editions.snapshot()['links'].get(old['id'])
+    db.set_watched(current['id'],True)
+    assert db.anime_progress(gid)==(1,13)
+    assert db.media_by_id(old['id'])['watched']==0
