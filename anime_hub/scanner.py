@@ -137,6 +137,10 @@ def _scan(root: Path, db, progress=lambda *_: None, diagnostics_path: Path | Non
             parsed_title=parse_title(parent.name,tuple(p.name for p in parent.parents if p!=root))
         media_files = [p for p in release.rglob("*") if p.is_file() and
                        p.suffix.lower() in VIDEO_EXTS | AUDIO_EXTS | IMAGE_EXTS]
+        from .parser import release_alias
+        alias=release_alias(media_files,release)
+        if alias and alias.casefold()!=parsed_title.title.casefold() and not parsed_title.alternate_title:
+            parsed_title.alternate_title=alias
         anime_id = state.source_id(db,release,parsed_title,media_files,category,original_sources)
         touched.append(anime_id)
         episode_count = extras_count = 0
@@ -147,7 +151,7 @@ def _scan(root: Path, db, progress=lambda *_: None, diagnostics_path: Path | Non
                          and re.search(r"\b(?:OVA|OAD)\b", item.path.stem, re.I) for item in videos)
         if parsed_title.format_hint is None and BUNDLE_MARKER.search(release.name) and direct_ova:
             parsed_title.format_hint = "OVA"
-        if parsed_title.format_hint is None and any(item.kind == "episode" for item in videos):
+        if parsed_title.format_hint is None and any(item.kind == "episode" and item.episode_end is None for item in videos):
             parsed_title.format_hint = "SERIES"
         # Standalone films/OVAs frequently have no episode token. Determine the
         # primary candidate relative to this release root (not all ancestors,

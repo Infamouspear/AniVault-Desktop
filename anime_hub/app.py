@@ -46,7 +46,7 @@ from .polish_ui import PolishMixin, SearchSuggestions, CoverListCard, DetailBack
 from .hub_ui import HubMixin, ArtworkHero, DetailRail, SelectionHook
 from .downloads import Downloads
 from .downloads_ui import DownloadsMixin
-from .organization import media_type as organization_media_type
+from .organization import media_type as organization_media_type, local_title
 from .metadata import cache_artwork, search_anilist
 from .playback import PlaybackMonitor, launch_vlc_session
 from .integrated_player import IntegratedPlayer, clean_episode_label, format_time
@@ -386,7 +386,7 @@ class Card(QFrame):
         art=QLabel("NO ARTWORK");art.setAlignment(Qt.AlignCenter);art.setFixedSize(POSTER_WIDTH,POSTER_HEIGHT);art.setStyleSheet("background:#171f2b;border-radius:8px;color:#707d8c");lay.addWidget(art)
         metadata=json.loads(row["metadata_json"] or "{}")
         self._poster_art=art;self._poster_path=metadata.get("cover_path")
-        titles=metadata.get("title") or {};name=titles.get("english") or titles.get("romaji") or row["title"] or "Unknown Anime"
+        name=local_title(row,metadata)
         label=TwoLineLabel(name);label.setObjectName("cardTitle");label.setFixedHeight(36);label.setToolTip(name);lay.addWidget(label)
         episodes=row["episode_count"] or 0;watched=row["watched_count"] or 0
         self._favorite=bool(row["favorite"]);self._base_title=name;self.title_label=label
@@ -1239,8 +1239,7 @@ class Window(MetadataQueueMixin,ScannerReviewMixin,AiringUpdatesMixin,HubMixin,L
     def _display_title(self, row, metadata=None):
         if metadata is None:
             metadata=json.loads(row["metadata_json"] or "{}")
-        return (metadata.get("title",{}).get("english") or metadata.get("title",{}).get("romaji")
-                or row["parsed_search_title"] or row["title"] or row["source_folder_name"] or "Unknown Anime")
+        return local_title(row,metadata)
 
     def _collection_log(self,event,collection=None,anime=None,result="success"):
         if (collection and collection["scope"]=="restricted") or (anime and self.db.anime_scope(anime)=="restricted"):
@@ -2711,8 +2710,7 @@ class Window(MetadataQueueMixin,ScannerReviewMixin,AiringUpdatesMixin,HubMixin,L
         if scope=="normal":
             follow=self._airing_follow_button({**metadata,"id":anime["anilist_id"]})
             if follow:outer.addWidget(follow,0,Qt.AlignLeft)
-        display_title=(metadata.get("title",{}).get("english") or metadata.get("title",{}).get("romaji")
-                       or anime["parsed_search_title"] or anime["title"] or anime["source_folder_name"] or "Unknown Anime")
+        display_title=local_title(anime,metadata)
         normal=[m for m in media if m["kind"]=="episode"]; watched=sum(1 for m in normal if m["watched"])
         banner_path=metadata.get("banner_path") or metadata.get("cover_path"); hero=BackdropFrame(banner_path);hero.safe_focal=scope=="restricted"; hero.setMinimumHeight(360); hero_layout=QHBoxLayout(hero); hero_layout.setContentsMargins(22,22,30,22)
         poster=QLabel("NO ARTWORK"); poster.setAlignment(Qt.AlignCenter); poster.setFixedSize(220,300); poster.setStyleSheet("background:#141d29;border:1px solid #39465a;border-radius:12px;color:#7c8898")

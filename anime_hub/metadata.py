@@ -63,7 +63,8 @@ class LookupReport:
 
 
 def _normal(value: str) -> str:
-    return re.sub(r"[^a-z0-9]+", "", value.casefold())
+    value=re.sub(r'\((?:TV|OVA|ONA|movie|special)\)','',value,flags=re.I)
+    return ''.join(c for c in value.casefold() if c.isalnum())
 
 
 STOP_WORDS = {"a","an","and","at","for","from","in","is","it","me","my","no","of","on","or","the","to","with"}
@@ -75,7 +76,7 @@ GENERIC_FALLBACK_WORDS = {
 
 def _words(value: str) -> set[str]:
     normalized = value.replace("’", "'").casefold()
-    return {word for word in re.findall(r"[a-z0-9]+", normalized) if len(word) > 1 and word not in STOP_WORDS}
+    return {word for word in re.findall(r"[^\W_]+", normalized) if len(word) > 1 and word not in STOP_WORDS}
 
 
 def _safe_fallback(original: str, variant: str) -> bool:
@@ -92,7 +93,7 @@ def _safe_fallback(original: str, variant: str) -> bool:
     return True
 
 
-def search_variants(title: str, alternate_titles: tuple[str, ...] = ()) -> list[str]:
+def search_variants(title: str, alternate_titles: tuple[str, ...] = (), *, season=None,part=None) -> list[str]:
     """Build conservative broadening queries, ordered from precise to broad."""
     variants = []
     def add(value: str, *, shortened: bool = False):
@@ -131,10 +132,14 @@ def search_variants(title: str, alternate_titles: tuple[str, ...] = ()) -> list[
     meaningful = [word for word in words if word.casefold().strip("!?.,'") not in STOP_WORDS]
     if meaningful:
         add(meaningful[-1].strip("!?.,'"), shortened=True)
+    if variants and (part or (season and season>1)):
+        precise=title+(f' Season {season}' if season else '')+(f' Part {part}' if part else '')
+        part_query=[f'{title} Part {part}'] if part else []
+        variants=list(dict.fromkeys([variants[0],precise,*part_query,*variants[1:]]))
     return variants[:6]
 
 
-def _candidate_season(candidate: dict) -> int:
+def _season_number(candidate):
     titles=candidate.get('title') or {};values=[*titles.values(),*(candidate.get('synonyms') or [])]
     for value in values:
         match=re.search(r'\bseason\s*(\d+)|\b(\d+)(?:st|nd|rd|th)\s+season\b',str(value),re.I)
@@ -145,12 +150,53 @@ def _candidate_season(candidate: dict) -> int:
         if re.search(r'\b(?:part|cour)\s*\d+',str(value),re.I):continue
         match=re.search(r'\s([2-9])\s*$',str(value))
         if match:return int(match.group(1))
-    return 1
+    return None
+
+
+def _candidate_season(candidate: dict) -> int:
+    return _season_number(candidate) or 1
+
+
+def candidate_seasons(candidates,search='',alternates=()):
+    """Bounded explicit prequel evidence already in this response, no crawling."""
+    by_id={c['id']:c for c in candidates};memo={}
+    series={'TV','TV_SHORT','ONA'}
+    def prequels(item):
+        return [e['node'] for e in (item.get('relations') or {}).get('edges',[]) if e.get('relationType')=='PREQUEL' and (e.get('node') or {}).get('type','ANIME')=='ANIME']
+    def previous(node,seen):
+        if node.get('format') in series:return resolve(node.get('id'),seen)
+        if node.get('format') not in {'OVA','SPECIAL'} or node.get('id') in seen or len(seen)>=6:return None
+        full=by_id.get(node.get('id'));edges=prequels(full) if full else []
+        values={previous(n,(*seen,node.get('id'))) for n in edges}
+        return values.pop() if values and None not in values and len(values)==1 else None
+    def resolve(identifier,seen=()):
+        if identifier in memo:return memo[identifier]
+        item=by_id.get(identifier)
+        if not item or identifier in seen or len(seen)>=6:return None
+        number=_season_number(item)
+        if number:return number
+        if item.get('format') is None:return 1
+        if item.get('format') not in series:return None
+        edges=prequels(item)
+        if not edges:return 1
+        predecessors={previous(n,(*seen,identifier)) for n in edges}
+        if None in predecessors or len(predecessors)!=1:
+            # Backstory OVAs can precede a first TV series. Exact base-title
+            # evidence may retain season one, but never override a direct TV
+            # prequel or assign an unverified later season.
+            names=[*(item.get('title') or {}).values()]
+            if not any(n.get('format') in series for n in edges) and any(_normal(n)==_normal(local) for n in names if n for local in (search,*alternates) if local):
+                memo[identifier]=1;return 1
+            return None
+        values=[*(item.get('title') or {}).values(),*(item.get('synonyms') or [])]
+        continuation=any(re.search(r'\b(?:part|cour)\s*[2-9]',str(v),re.I) for v in values)
+        result=predecessors.pop()+(0 if continuation else 1);memo[identifier]=result;return result
+    return {identifier:resolve(identifier) for identifier in by_id}
 
 
 def _old_score(search: str, candidate: dict, detected_season: int | None = None,
            detected_year: int | None = None, local_episode_count: int | None = None,
-           alternate_searches: tuple[str, ...] = ()) -> float:
+           alternate_searches: tuple[str, ...] = (), *, resolved_season=None) -> float:
     titles = candidate.get("title") or {}
     values = [titles.get("english"), titles.get("romaji"), titles.get("native"), *(candidate.get("synonyms") or [])]
     base = 0.0
@@ -185,7 +231,7 @@ def _old_score(search: str, candidate: dict, detected_season: int | None = None,
         automatic_cap = 0.79
     score = base
     if detected_season:
-        candidate_season = _candidate_season(candidate)
+        candidate_season = resolved_season or _candidate_season(candidate)
         if candidate_season == detected_season:
             score += 0.20 if detected_season > 1 else 0.08
         elif detected_season > 1:
@@ -208,15 +254,17 @@ def _old_score(search: str, candidate: dict, detected_season: int | None = None,
 
 MATCH_GENERIC={'ova','ovas','oad','special','specials','movie','movies','season','series','part','cour','sp'}
 
-def evaluate_candidate(search,candidate,season=None,year=None,count=None,alternates=(),format_hint=None,part=None):
+def evaluate_candidate(search,candidate,season=None,year=None,count=None,alternates=(),format_hint=None,part=None,season_context=None):
     reasons=[];values=list((candidate.get('title') or {}).values())+list(candidate.get('synonyms') or [])
     anchors=[_words(v)-MATCH_GENERIC for v in (search,*alternates)]
     anchors=[v for v in anchors if v]
     if not anchors:return {'id':candidate.get('id'),'score':0.0,'eligible':False,'reason':'No franchise title evidence; generic release label only.'}
     if not isinstance(candidate.get('id'),int) or not values or candidate.get('type','ANIME')!='ANIME':reasons.append('Invalid or incompatible media identity.')
-    if season and _candidate_season(candidate)!=season:reasons.append('Conflicting season number.')
+    resolved=season_context.get(candidate.get('id')) if season_context is not None else _candidate_season(candidate)
+    if season and resolved!=season:reasons.append('Catalog season order is unverified.' if resolved is None else 'Conflicting season number.')
     candidate_parts={int(m.group(1)) for value in values for m in re.finditer(r'\b(?:part|cour)\s*(\d+)',str(value),re.I)}
-    if part and (candidate_parts!={part}):reasons.append('Missing or conflicting part/cour identifier.')
+    implicit_first=part==1 and not candidate_parts and bool(season) and resolved==season and candidate.get('format') in {'TV','TV_SHORT','ONA'}
+    if part and candidate_parts!={part} and not implicit_first:reasons.append('Missing or conflicting part/cour identifier.')
     local_text=' '.join(str(v) for v in (search,*alternates)).casefold()
     for qualifier in ('picture drama','prologue','recap','compilation','digest'):
         if any(qualifier in str(value).casefold() for value in values) and qualifier not in local_text:reasons.append('Unrequested '+qualifier+' release.')
@@ -225,12 +273,14 @@ def evaluate_candidate(search,candidate,season=None,year=None,count=None,alterna
     if not special and any(PICTURE_DRAMA.search(str(v)) for v in values):reasons.append('Unrequested picture/visual drama release.')
     if special and not any(PICTURE_DRAMA.search(str(v)) for v in values):reasons.append('Explicit picture/visual drama identity is missing from candidate.')
     kind=candidate.get('format')
+    if count and count>1 and kind in {'SPECIAL','OVA'} and candidate.get('episodes')==1:
+        reasons.append('Multiple local files need review before linking to one catalog special.')
     allowed={'PICTURE_DRAMA':{'SPECIAL','OVA','ONA'},'SERIES':{'TV','TV_SHORT','ONA'},'MOVIE':{'MOVIE'},'OVA':{'OVA','ONA','SPECIAL'},'SPECIAL':{'SPECIAL','OVA','ONA'}}
     if format_hint in allowed and kind and kind not in allowed[format_hint]:reasons.append('Incompatible media format.')
     shared=max((len(anchor & (_words(v)-MATCH_GENERIC)) for anchor in anchors for v in values if v),default=0)
     if not shared:reasons.append('Franchise title conflicts with the local release.')
     if reasons:return {'id':candidate.get('id'),'score':0.0,'eligible':False,'reason':' '.join(reasons)}
-    score=_old_score(search,candidate,season,year,count,alternates)
+    score=_old_score(search,candidate,season,year,count,alternates,resolved_season=resolved)
     # Distinctive short franchise names need complete token evidence, not fuzzy fragments.
     single=next((next(iter(a)) for a in anchors if len(a)==1),None)
     if single and len(single)>=7 and single not in GENERIC_FALLBACK_WORDS and any(re.match(r'^'+re.escape(single)+r'\b',str(v),re.I) for v in values if v):score=max(score,.94)
@@ -258,7 +308,8 @@ class AniListClient:
         if not title or title=='Unknown Anime' or is_structural_folder(title):
             report.failure_kind='no_match';report.failure_reason='A structural folder label is not a searchable release identity; supply its franchise title in Review.';return report
         with self._lock:
-            for variant in search_variants(title,alternate_titles):
+            variants=search_variants(title,alternate_titles,season=detected_season,part=detected_part)
+            for index,variant in enumerate(variants):
                 if cancel_callback():report.failure_kind='cancelled';report.failure_reason='Metadata matching cancelled';return report
                 report.search_variants.append(variant)
                 body=getattr(self,'query_cache',{}).get(variant)
@@ -284,7 +335,8 @@ class AniListClient:
                     report.failure_kind='invalid_response';report.next_retry=(self.scheduler or get_scheduler()).clock()+300;report.api_error='Invalid candidate identities';report.failure_reason='Invalid metadata response; retry is deferred';return report
                 report.candidates=list(candidate_map.values())
                 if report.candidates:
-                    evaluations=[evaluate_candidate(title,item,detected_season,detected_year,local_episode_count,alternate_titles,detected_format,detected_part) for item in report.candidates]
+                    seasons=candidate_seasons(report.candidates,title,alternate_titles)
+                    evaluations=[evaluate_candidate(title,item,detected_season,detected_year,local_episode_count,alternate_titles,detected_format,detected_part,seasons) for item in report.candidates]
                     report.decisions=evaluations
                     ranked=sorted(zip(evaluations,report.candidates),key=lambda pair:pair[0]['score'],reverse=True)
                     best_score,best=ranked[0];report.confidence=best_score['score']
@@ -292,6 +344,22 @@ class AniListClient:
                     if best_score['eligible'] and report.confidence>=.86 and report.confidence-runner>=.05:
                         report.selected=best;report.confidence_level='High Confidence';report.failure_reason='';break
                     report.confidence_level='Needs Review'
+                    # A crowded first page may omit the desired release but
+                    # explicitly name it in a sequel edge. Search that name,
+                    # then evaluate the full response under the same rules.
+                    related=[]
+                    for parent in report.candidates:
+                        parent_season=seasons.get(parent['id'])
+                        appropriate=parent_season==detected_season if detected_part else detected_season and parent_season==detected_season-1
+                        if not appropriate:continue
+                        for edge in (parent.get('relations') or {}).get('edges',[]):
+                            node=edge.get('node') or {};names=node.get('title') or {}
+                            if edge.get('relationType')!='SEQUEL' or node.get('type','ANIME')!='ANIME':continue
+                            if detected_part and not any(re.search(r'\b(?:part|cour)\s*'+str(detected_part)+r'\b',str(v),re.I) for v in names.values()):continue
+                            name=names.get('english') or names.get('romaji')
+                            if name and name not in variants and name not in related:related.append(name)
+                    variants[index+1:index+1]=related[:max(0,6-index-1)]
+                    del variants[6:]
         if not report.candidates:
             report.failure_kind='no_match';report.failure_reason='AniList returned no candidates after fallback searches'
         elif not report.selected:

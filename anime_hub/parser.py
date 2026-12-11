@@ -48,8 +48,8 @@ NOISE_TOKEN = re.compile(
     r"aac(?:[^\]]*)?|flac(?:[^\]]*)?|[0-9a-f]{8})\]", re.I
 )
 RELEASE_METADATA = re.compile(
-    r"\b(?:2160p|1080p|720p|480p|blu[- ]?ray|b[dr](?:rip)?|web(?:[- .]?dl|rip)?|remux|"
-    r"hevc|avc|x26[45]|h\.?26[45]|8\s*bit|10\s*bit|flac|aac|opus|ac-?3|e-?ac-?3|"
+    r"\b(?:2160[pi]|1080[pi]|720[pi]|576[pi]|480[pi]|(?:R[12])?DVD(?:rip)?|blu[- ]?ray|b[dr](?:rip)?|web(?:[- .]?dl|rip)?|remux|"
+    r"hevc|avc|x26[45]|h\.?26[45]|hi10p?|8\s*bit|10\s*bit|flac|aac|opus|ac-?3|e-?ac-?3|"
     r"dual[- ]?audio|multi[- ]?subs?|multi[- ]?audio|eng[- ]?subs?|ddp?\s*\d(?:\.\d)?|"
     r"proper|repack)\b", re.I
 )
@@ -97,6 +97,13 @@ class ParsedFile:
 
 
 def _tidy(value: str) -> str:
+    bracket_titles=[m.group(1) for m in re.finditer(r'\[([^\]]+)\]',value)
+                    if not RELEASE_METADATA.search(m.group(1)) and not DESCRIPTOR_PAREN.search(m.group(1)) and not re.fullmatch(r'[0-9vV .+\-–—]+|(?:19|20)\d{2}',m.group(1))]
+    for match in list(re.finditer(r'\([^()]*\)',value)):
+        if RELEASE_METADATA.search(match[0]):
+            if value[:match.start()].strip():value=value[:match.start()];break
+            value=value[match.end():];break
+    value=re.sub(r'(?i)\bS\d+(?:\s*\+\s*(?:S\d+|movies?|ovas?|oads?|specials?|extras?))+',' ',value)
     value = NOISE_TOKEN.sub(" ", value)
     value = HASH_TOKEN.sub(" ", value)
     value = EPISODE_RANGE_PAREN.sub(" ", value)
@@ -114,7 +121,8 @@ def _tidy(value: str) -> str:
     value = re.sub(r"[_\.]+", " ", value)
     value = re.sub(r"\s+", " ", value)
     value = TRAILING_DESCRIPTOR.sub(" ", value)
-    return value.strip(" -–—()[]")
+    value=value.strip(" -–—()[]")
+    return value or (bracket_titles[0].strip() if bracket_titles else '')
 
 
 STRUCTURAL_FOLDER = re.compile(
@@ -132,7 +140,7 @@ def is_structural_folder(name: str) -> bool:
 
 def is_meaningful_title(value: str) -> bool:
     cleaned = value.strip()
-    return bool(cleaned and not is_structural_folder(cleaned) and re.search(r"[A-Za-z0-9]", cleaned))
+    return bool(cleaned and not is_structural_folder(cleaned) and any(c.isalnum() for c in cleaned))
 
 
 def parse_title(folder_name: str, parent_names: tuple[str, ...] = ()) -> ParsedTitle:
@@ -167,8 +175,10 @@ def parse_title(folder_name: str, parent_names: tuple[str, ...] = ()) -> ParsedT
     alternate = _tidy(before_english)
     title = _tidy(english) if english else alternate
     if not is_meaningful_title(title):
-        cleaned_parents = [parse_title(name).title for name in parent_names if not is_structural_folder(name)]
-        title = next((name for name in cleaned_parents if is_meaningful_title(name)), "")
+        cleaned_parents = [parse_title(name) for name in parent_names if not is_structural_folder(name)]
+        inherited=next((p for p in cleaned_parents if is_meaningful_title(p.title)),None)
+        title=inherited.title if inherited else ''
+        if inherited:alternate=inherited.alternate_title;english=bool(alternate)
     if not is_meaningful_title(title):
         title = next((name.strip() for name in parent_names if is_meaningful_title(name)), "")
     if not is_meaningful_title(title) and is_meaningful_title(folder_name):
@@ -185,7 +195,32 @@ def parse_title(folder_name: str, parent_names: tuple[str, ...] = ()) -> ParsedT
                        season_explicit=season_match is not None, format_hint=hint)
 
 
+def filename_title(stem):
+    """Release-title evidence before an episode token, not an episode's subtitle."""
+    stem=stem.replace('_',' ')
+    cut=re.search(r'(?i)(?:\bS\d+E\d+|\b(?:episode|ep)\s*\d+|(?:\s-\s*|\[)\d{1,4}(?:v\d+)?(?=[\]\s.~-]|$))',stem)
+    if not cut:return None
+    prefix=stem[:cut.start()].strip(' -.')
+    if not prefix:return None
+    parsed=parse_title(prefix)
+    return parsed.title if parsed.title!='Unknown Anime' and is_meaningful_title(parsed.title) else None
+
+
+def release_alias(files,root):
+    """Bounded filename consensus; generic numbered files are never title evidence."""
+    from collections import Counter
+    titles=[]
+    eligible=(p for p in files if p.suffix.lower() in VIDEO_EXTS and not any(extra_folder_kind(n) for n in p.relative_to(root).parts[:-1]))
+    for path in sorted(eligible,key=str)[:64]:
+        value=filename_title(path.stem)
+        if value:titles.append(value)
+    if not titles:return None
+    counts=Counter(v.casefold() for v in titles);best,count=counts.most_common(1)[0]
+    return next(v for v in titles if v.casefold()==best) if count>=2 and count/len(titles)>=.8 else None
+
+
 def classify_file(path: Path, release_season: int = 1, *, release_root: Path | None = None) -> ParsedFile:
+    stem=path.stem.replace('_',' ')
     suffix = path.suffix.lower()
     parents = (path.relative_to(release_root).parts[:-1] if release_root is not None
                else tuple(parent.name for parent in reversed(path.parents)))
@@ -202,24 +237,24 @@ def classify_file(path: Path, release_season: int = 1, *, release_root: Path | N
         if release_root is None:
             kind = "special"
         return ParsedFile(path, kind, reason=f"{folder_kind} folder relative to release")
-    if re.match(r'(?i)^(?:OP|ED|NCOP|NCED)(?:\d+)?(?:[ ._-]|$)', path.stem):
+    if re.match(r'(?i)^(?:OP|ED|NCOP|NCED)(?:\d+)?(?:[ ._-]|$)', stem):
         return ParsedFile(path, 'special', reason='opening/ending or credit sequence')
     if release_root is not None and re.search(
         r"(?<![a-z0-9])(?:trailers?|previews?|pv\d*|cm\d*|samples?|creditless|bonus|menus?)(?![a-z0-9])",
-        path.stem, re.I,
+        stem, re.I,
     ):
         return ParsedFile(path, "special", reason="explicit bonus or promotional marker")
     from .episode_identity import source_label
-    label=source_label(path.stem)
-    if label is not None and ('.' in label or re.search(r'(?i)\b(?:stage|turn)\s',path.stem)) and not SPECIAL_CODE.search(path.stem):
-        numbered_season=re.search(r'(?i)\bS([0-9]+)E',path.stem)
+    label=source_label(stem)
+    if label is not None and ('.' in label or re.search(r'(?i)\b(?:stage|turn)\s',stem)) and not SPECIAL_CODE.search(stem):
+        numbered_season=re.search(r'(?i)\bS([0-9]+)E',stem)
         exact_season=int(numbered_season.group(1)) if numbered_season else release_season
         return ParsedFile(path,'episode',exact_season,None,'exact source episode identifier',episode_label=label) if '.' in label else ParsedFile(path,'episode',release_season,int(label),'explicit episode identifier',episode_label=label)
-    episode_match=EPISODE_PATTERNS[0].search(path.stem)
-    if episode_match and not SPECIAL_CODE.search(path.stem):
-        end=re.match(r'[-~+]E?(\d{1,4})',path.stem[episode_match.end():],re.I)
+    episode_match=EPISODE_PATTERNS[0].search(stem)
+    if episode_match and not SPECIAL_CODE.search(stem):
+        end=re.match(r'[-~+]E?(\d{1,4})',stem[episode_match.end():],re.I)
         return ParsedFile(path,'episode',int(episode_match.group(1)),int(episode_match.group(2)),'SxxExx pattern',int(end.group(1)) if end else None)
-    if SPECIAL_CODE.search(path.stem) or SPECIAL_WORDS.search(path.stem):
+    if SPECIAL_CODE.search(stem) or SPECIAL_WORDS.search(stem):
         return ParsedFile(path, "special", reason="recognized special marker in name")
 
     path_season = release_season
@@ -229,20 +264,27 @@ def classify_file(path: Path, release_season: int = 1, *, release_root: Path | N
             path_season = int(season_match.group(1))
             break
 
-    match = EPISODE_PATTERNS[0].search(path.stem)
+    match = EPISODE_PATTERNS[0].search(stem)
     if match:
         return ParsedFile(path, "episode", int(match.group(1)), int(match.group(2)), "SxxExx pattern")
-    explicit_e = re.search(r"(?:^|[\s._-])E0*(\d{1,4})(?:v\d+)?(?=[\s._\[\]()-]|$)", path.stem, re.I)
+    packed=re.search(r'(?i)(?:\s-\s*|\bE)(\d{1,4})\s*[-–—~+]\s*E?(\d{1,4})(?=\s|\[|\(|$)',stem)
+    if packed and int(packed[2])>int(packed[1]):
+        return ParsedFile(path,'episode',path_season,int(packed[1]),'explicit episode range',int(packed[2]))
+    bracketed=list(re.finditer(r'\[(\d{1,3})(?:v\d+)?(?:[-–—~](\d{1,3}))?\]',stem,re.I))
+    if len(bracketed)==1 and int(bracketed[0][1]) not in {264,265,480,720}:
+        found=bracketed[0];last=int(found[2]) if found[2] else None
+        if last is None or last>int(found[1]):return ParsedFile(path,'episode',path_season,int(found[1]),'bracketed episode identifier',last)
+    explicit_e = re.search(r"(?:^|[\s._-])E0*(\d{1,4})(?:v\d+)?(?=[\s._\[\]()-]|$)", stem, re.I)
     if explicit_e:
         return ParsedFile(path, "episode", path_season, int(explicit_e.group(1)), "explicit Exx pattern")
     for pattern in EPISODE_PATTERNS[1:]:
-        match = pattern.search(path.stem)
+        match = pattern.search(stem)
         if match:
             return ParsedFile(path, "episode", path_season, int(match.group(1)), "explicit episode-number pattern")
 
     # Real releases often use just "Title 01". Ignore technical/year numbers,
     # then prefer the final plausible 1-3 digit token.
-    number_source = re.sub(r"\[[^\]]*\]|\([^)]*\)", " ", path.stem)
+    number_source = re.sub(r"\[[^\]]*\]|\([^)]*\)", " ", stem)
     number_source = re.sub(r"(?<=\d)v\d+\b", "", number_source, flags=re.I)
     plausible = [int(value) for value in re.findall(r"(?<![A-Za-z0-9])0*(\d{1,3})(?![A-Za-z0-9])", number_source)
                  if int(value) not in {264, 265, 480, 720}]

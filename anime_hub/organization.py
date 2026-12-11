@@ -20,6 +20,27 @@ def display_title(item):
     return (title.get('english') or title.get('userPreferred') or title.get('romaji') or title.get('native') or 'Untitled') if isinstance(title,dict) else str(title)
 
 
+def local_title(row,item=None):
+    """Search identity can omit qualifiers; a visible unmatched card must not."""
+    from pathlib import Path
+    from .parser import parse_title
+    row=dict(row);item=metadata(row.get('metadata_json')) if item is None else item
+    official=item.get('title')
+    if official and (not isinstance(official,dict) or any(official.values())):return display_title(item)
+    source=row.get('source_folder_name')
+    root=Path(row.get('root_path') or '')
+    parsed=parse_title(source,tuple(p.name for p in root.parents if p.name)) if source else None
+    if source:
+        from .editions import edition_parent
+        parent=edition_parent(root)
+        if parent and parent.name.casefold() not in {'anime','library','media','videos','collection'}:
+            parsed=parse_title(parent.name,tuple(p.name for p in parent.parents if p.name))
+    title=(parsed.title if parsed and parsed.title!='Unknown Anime' else row.get('parsed_search_title') or row.get('title')) or 'Unknown Anime'
+    if parsed and parsed.season_explicit:title+=f' · Season {parsed.season}'
+    if parsed and parsed.part:title+=f' · Part {parsed.part}'
+    return title
+
+
 def media_type(item):
     return item.get('type') or ('MANGA' if item.get('format') in {'MANGA','ONE_SHOT','NOVEL'} else 'ANIME')
 
@@ -66,7 +87,7 @@ class Organization:
         for row in anime_rows:
             row=dict(row);item=metadata(row['metadata_json'])
             row['metadata_json']=json.dumps(item)
-            row['display_title']=display_title(item) if item.get('title') else row.get('parsed_search_title') or row['title']
+            row['display_title']=local_title(row,item)
             row['available_count']=row.get('available_count',availability.get(row['id'],0))
             if scopes[row['id']] != scope:continue
             item['isAdult'] = scope == 'restricted'

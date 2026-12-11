@@ -25,7 +25,7 @@ def migrate(db):
 
 
 def fingerprint(payload,files):
-    value={**payload,'files':sorted((r['id'],r['path'],r['season'],r['episode'],r['size_bytes'],(r['file_identity'] if 'file_identity' in r.keys() and r['file_identity'] else r['modified']),r['present']) for r in files)}
+    value={**payload,'matching_policy':2,'files':sorted((r['id'],r['path'],r['season'],r['episode'],r['size_bytes'],(r['file_identity'] if 'file_identity' in r.keys() and r['file_identity'] else r['modified']),r['present']) for r in files)}
     return hashlib.sha256(json.dumps(value,sort_keys=True).encode()).hexdigest()
 
 

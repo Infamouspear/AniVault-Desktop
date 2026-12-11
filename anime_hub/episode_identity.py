@@ -27,6 +27,7 @@ def assign_labels(files,picture=False):
 
 
 def display_episode(row):
+    if 'episode_end' in row.keys() and row['episode_end'] is not None:return f"{row['episode']}–{row['episode_end']}"
     return row['episode_label'] if 'episode_label' in row.keys() and row['episode_label'] is not None else row['episode']
 
 

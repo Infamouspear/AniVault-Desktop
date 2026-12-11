@@ -107,6 +107,9 @@ def matches_filter(row,name):
 def edition_parent(path):
     """Only neutral edition descriptors inherit a meaningful parent's title."""
     path=Path(path);name=path.name
+    # Fully bracketed releases can contain the actual show name, not merely
+    # neutral edition tags. Do not discard that title and inherit a container.
+    if not re.sub(r'\[[^\]]*\]','',name).strip():return None
     if not SOURCE.search(name) or re.search(r'(?i)\b(?:season|cour|part|s\d+|ova|oad|special|movie|picture[ ._-]?drama)\b',name):return None
     neutral=SOURCE.sub(' ',name)
     neutral=re.sub(r'\[[^\]]+\]|\([^)]*\)', ' ',neutral)

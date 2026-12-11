@@ -1,5 +1,6 @@
 from anime_hub.database import Database
 from anime_hub.scanner import scan
+from unittest.mock import patch
 
 
 def video(folder, name):
@@ -83,13 +84,15 @@ def test_cyberpunk_second_season_cannot_reuse_first_season_metadata(tmp_path):
     def lookup(title, season, year, client, *args):
         from anime_hub.metadata import search_variants
         client.query_cache = {variant: {'data': {'Page': {'media': matches}}}
-                              for variant in search_variants(title)}
+                              for variant in search_variants(title,season=season)}
         return client.lookup(title, season, year, *args)
 
     db = Database(tmp_path / 'vault.db')
     try:
         scan(root, db, match_online=False)
-        process(db, lookup=lookup, include_artwork=False)
+        with patch('urllib.request.urlopen',side_effect=AssertionError('Offline matching fixture attempted a network request')) as transport:
+            process(db, lookup=lookup, include_artwork=False)
+            transport.assert_not_called()
         rows = sorted(db.anime_list(), key=lambda row: row['detected_season'])
         assert [r['anilist_id'] for r in rows] == [120377, None]
         assert rows[0]['id'] != rows[1]['id']

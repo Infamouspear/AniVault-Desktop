@@ -20,7 +20,9 @@ def candidate(identifier,title,format='TV',adult=False):
 
 def lookup(items,title,season=None,format=None,part=None):
     client=AniListClient(min_interval=0,max_retries=0);client.query_cache={title:{'data':{'Page':{'media':items}}}}
-    with patch('anime_hub.metadata.search_variants',return_value=[title]):return client.lookup(title,season,detected_format=format,detected_part=part)
+    with patch('anime_hub.metadata.search_variants',return_value=[title]),patch('urllib.request.urlopen',side_effect=AssertionError('Offline matching fixture attempted a network request')) as transport:
+        report=client.lookup(title,season,detected_format=format,detected_part=part)
+        transport.assert_not_called();return report
 
 
 @pytest.mark.parametrize('season,expected',[(1,100668),(2,112323),(3,154473)])
