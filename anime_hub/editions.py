@@ -240,6 +240,7 @@ class Editions:
     def unique_files(rows):
         seen=set();result=[]
         for row in rows:
+            row=dict(row)
             key=row.get('file_identity') or os.path.normcase(os.path.abspath(row['path']))
             if key not in seen:seen.add(key);result.append(row)
         return result
