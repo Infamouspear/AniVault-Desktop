@@ -418,9 +418,21 @@ class HubMixin:
             FROM media WHERE present=1 AND kind='episode' GROUP BY anime_id
         """).fetchall()
         episodes={r[0]:r for r in rows if r[0] in anime}
+        for aid,entity in anime.items():
+            if aid<0:
+                row=entity.local
+                members={r['id'] for r in self.db.editions.members(aid)}
+                resumed=any(r[3] for r in rows if r[0] in members)
+                episodes[aid]=(aid,row['episode_count'],row['watched_count'],int(resumed))
         data=summarize(list(anime.values()),manga,episodes.values())
+        data['editions_owned']=sum(e.local.get('edition_count',1) for e in anime.values())
+        physical_ids={aid for aid in anime if aid>0}
+        physical_ids.update(r['id'] for aid in anime if aid<0 for r in self.db.editions.members(aid))
+        data['physical_episode_files']=sum(r[1] for r in rows if r[0] in physical_ids)
+        data['multi_edition_anime']=sum(e.local.get('edition_count',1)>1 for e in anime.values())
         from .dashboard import storage_text
         anime_sizes=[r[1:] for r in self.db.connection.execute("SELECT anime_id,count(*),count(size_bytes),coalesce(sum(size_bytes),0) FROM media WHERE present=1 AND kind IN ('episode','extra','movie','special','ova','trailer') GROUP BY anime_id") if r[0] in anime]
+        if self.db.editions.snapshot()['groups']:anime_sizes=self.db.editions.storage_rows(set(anime))
         manga_ids={e.local['id'] for e in manga}
         manga_sizes=[r[1:] for r in self.db.connection.execute("SELECT series_id,count(*),count(size_bytes),coalesce(sum(size_bytes),0) FROM manga_items WHERE present=1 GROUP BY series_id") if r[0] in manga_ids]
         data['storage']=storage_text(anime_sizes+manga_sizes)

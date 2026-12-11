@@ -443,6 +443,9 @@ def analytics(window, data, anime, manga, viewport, scope="normal"):
     anime_bytes, manga_bytes = data["storage_bytes"]
     size = anime_bytes + manga_bytes
     storage_layout.addWidget(QLabel(f"{data['storage']} indexed"))
+    if data.get('multi_edition_anime'):
+        detail=QLabel(f"{data['editions_owned']:,} editions across {len(anime):,} anime · {data['multi_edition_anime']:,} multi-edition titles · {data['physical_episode_files']:,} physical regular files · {data['indexed']:,} logical episodes")
+        detail.setWordWrap(True);storage_layout.addWidget(detail)
     if size:
         bar = QFrame()
         bar.setFixedHeight(16)

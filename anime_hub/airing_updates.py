@@ -75,7 +75,7 @@ class AiringUpdates:
         stamp=self.db.change_stamp();cached=getattr(self,'_local_cache',None)
         if cached and cached[0]==stamp:return cached[1]
         result={}
-        for row in self.db.anime_list():
+        for row in self.db.logical_anime_list():
             identifier=positive_id(row['anilist_id']);item=metadata(row['metadata_json']);item['id']=identifier
             if identifier and self.db.anime_scope(row,fresh=False)=='normal' and identifier not in self.blocked_ids():
                 result.setdefault(identifier,[]).append((dict(row),item))
@@ -136,9 +136,22 @@ class AiringUpdates:
         by_local={r['id']:positive_id(r['anilist_id']) for r in self.db.anime_list()
                   if self.db.anime_scope(r,fresh=False)=='normal' and positive_id(r['anilist_id'])}
         result={identifier:[] for identifier in by_local.values()}
-        for row in self.db.connection.execute("SELECT anime_id,season,episode,episode_label,episode_end,path,kind FROM media WHERE present=1 AND kind IN ('episode','movie','other','special')"):
+        snap=self.db.editions.snapshot()
+        groups={aid:self.db.editions.group(aid) for aid in by_local} if snap['groups'] else {}
+        for row in self.db.connection.execute("SELECT id,anime_id,season,episode,episode_label,episode_end,path,kind FROM media WHERE present=1 AND kind IN ('episode','movie','other','special')"):
             if row['anime_id'] in by_local:
                 item=dict(row)
+                group=groups.get(row['anime_id'])
+                member=snap['members'].get(row['anime_id'])
+                if member and member['removed']:continue
+                if group:
+                    links=snap['links'].get(row['id'],[])
+                    eps=snap['episodes'][group['id']]
+                    for link in links:
+                        label=eps[link['episode_key']]['label']
+                        if positive_id(label):result[by_local[row['anime_id']]].append({**item,'episode':int(label),'numbering_confident':True})
+                    if not links:result[by_local[row['anime_id']]].append({**item,'numbering_confident':False})
+                    continue
                 label=row['episode_label']
                 # Scanner V2 labels preserve zero/fractional bonus identities. Their
                 # sequential playback ordinal must never masquerade as an airing ID.

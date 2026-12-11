@@ -396,6 +396,10 @@ class Card(QFrame):
         self._count_noun='movie' if kind=='MOVIE' else 'episode';self._extra_count=(row['extras_count'] or 0) if 'extras_count' in row.keys() else 0
         self.set_favorite(self._favorite)
         self.status_label=text_slot(lay,'muted',20);self.set_manual_status(manual_status)
+        if 'edition_count' in row.keys() and row['edition_count']>1:
+            from .editions_ui import group_size_text
+            edition_label=QLabel(f"{row['edition_count']} editions · {group_size_text(dict(row))}")
+            edition_label.setObjectName('editionCardInfo');edition_label.setFixedHeight(18);lay.addWidget(edition_label)
         if next_episode:
             footer=footer_slot(lay)
             box=QHBoxLayout(footer);box.setContentsMargins(0,0,0,0);button=QPushButton(f"Continue Episode {next_episode}");button.setFixedHeight(28);button.setStyleSheet('padding:3px 7px');button.clicked.connect(lambda:self.continue_clicked.emit(self.anime_id));box.addWidget(button)
@@ -1264,7 +1268,8 @@ class Window(MetadataQueueMixin,ScannerReviewMixin,AiringUpdatesMixin,HubMixin,L
 
     def _register_status_card(self,card,scope,key):
         if hasattr(card,"set_manual_status"):self._status_card_refs.setdefault((scope,key),[]).append(weakref.ref(card))
-        if hasattr(card,'anime_id') and hasattr(self,'airing_updates'):self._decorate_airing_card(card,[card.anime_id],scope)
+        if hasattr(card,'anime_id') and hasattr(self,'airing_updates') and getattr(card,'_airing_marker_scope',None)!=scope:
+            card._airing_marker_scope=scope;self._decorate_airing_card(card,[card.anime_id],scope)
         if not hasattr(card,'_hub_selection'):
             card._hub_selection=SelectionHook(self,card,scope,key)
 
@@ -1564,7 +1569,7 @@ class Window(MetadataQueueMixin,ScannerReviewMixin,AiringUpdatesMixin,HubMixin,L
         if ids:
             def render(items):
                 if self.current_view!="franchise_detail" or self._franchise_session!=session or not self.db.franchise(franchise_id):return
-                status.setText(f"{len(items)} direct relation suggestion(s)");local=unique_anilist_rows(self.db.anime_list())
+                status.setText(f"{len(items)} direct relation suggestion(s)");local=unique_anilist_rows(self.db.logical_anime_list())
                 member_ids={row["id"] for row in self.db.franchise_anime(franchise_id)}
                 for item in sorted(items,key=lambda item:not bool(local.get(int(item['id'])))):
                     if item.get('isAdult') is True:continue
@@ -1941,7 +1946,7 @@ class Window(MetadataQueueMixin,ScannerReviewMixin,AiringUpdatesMixin,HubMixin,L
         if restricted:self._section_page_cache["restricted_saved"]=page
         self.replace(page)
         def render():
-            grid.clear_cards(); local=unique_anilist_rows(self.db.anime_list()); cards=[]
+            grid.clear_cards(); local=unique_anilist_rows(self.db.logical_anime_list()); cards=[]
             for row in ([] if restricted else self.db.saved_titles(sort.currentText(),scope)):
                 try:item=json.loads(row["metadata_json"])
                 except Exception:continue
@@ -2016,7 +2021,7 @@ class Window(MetadataQueueMixin,ScannerReviewMixin,AiringUpdatesMixin,HubMixin,L
             if self.current_view==view_name and self.stack.currentWidget() is page:
                 genre_picker.set_options(options.get("genres") or []); tag_picker.set_options([tag.get("name") for tag in options.get("tags") or [] if tag.get("name")])
         self._request_discover_filters(landing_filters_loaded,restricted)
-        local={} if media_type=="MANGA" else unique_anilist_rows(self.db.anime_list())
+        local={} if media_type=="MANGA" else unique_anilist_rows(self.db.logical_anime_list())
         recommendation=self._recommendation_profile(scope,media_type)
         page.setProperty("recommendationFingerprint",recommendation.fingerprint);page.setProperty("recommendationBuiltAt",time.time())
         rec_spec=recommendation.query()
@@ -2112,7 +2117,7 @@ class Window(MetadataQueueMixin,ScannerReviewMixin,AiringUpdatesMixin,HubMixin,L
         filters.setSpacing(6);outer.setSpacing(8)
         chips=QLabel(); chips.setObjectName("muted"); filters.addWidget(chips); outer.addLayout(filters)
         scroll=QScrollArea(); scroll.setWidgetResizable(True); host=QWidget(); host_layout=QVBoxLayout(host); grid=ResponsiveSeasonGrid([],context=f"Discover: {heading}"); host_layout.addWidget(grid); status=QLabel(); status.setObjectName("muted"); host_layout.addWidget(status,0,Qt.AlignHCenter); host_layout.addStretch(); scroll.setWidget(host); outer.addWidget(scroll); self.replace(page)
-        local={} if media_type=="MANGA" else unique_anilist_rows(self.db.anime_list()); state={"page":0,"has_next":True,"loading":False,"ids":set(),"retry":0}
+        local={} if media_type=="MANGA" else unique_anilist_rows(self.db.logical_anime_list()); state={"page":0,"has_next":True,"loading":False,"ids":set(),"retry":0}
         def values():
             integer=lambda text:int(text) if text.strip().isdigit() else None
             selected_sort=sort_map[sort_box.currentText()]
@@ -2198,6 +2203,8 @@ class Window(MetadataQueueMixin,ScannerReviewMixin,AiringUpdatesMixin,HubMixin,L
         controls=CompactFilterLayout(38); search=QLineEdit(search_text); search.setPlaceholderText("Search your library…"); decorate_search(search);search.setMinimumWidth(170);controls.addWidget(search)
         category=QComboBox(); category.setObjectName("libraryCategory"); category.addItems(["All categories","TV Anime","Web Anime","Movies","Specials","Airing","Finished","Watching","Unwatched","Other"]); controls.addWidget(category); outer.addLayout(controls)
         state=QComboBox(); state.addItems(["All states","Watched","Unwatched","In Progress","Completed","Has Extras","Favorites","Unrated"]); controls.addWidget(state)
+        from .editions import FILTERS,matches_filter as edition_filter
+        state.addItems(FILTERS)
         sort=QComboBox(); sort.addItems(["Title A-Z","Recently Added","Recently Watched","Progress","Year"]); controls.addWidget(sort)
         if category_filter and category.findText(category_filter)>=0: category.setCurrentText(category_filter)
         if state_filter and state.findText(state_filter)>=0: state.setCurrentText(state_filter)
@@ -2205,6 +2212,8 @@ class Window(MetadataQueueMixin,ScannerReviewMixin,AiringUpdatesMixin,HubMixin,L
         view=QComboBox();view.setObjectName('libraryViewMode');view.addItems(['Franchises','Individual Titles']);view.setCurrentText(view_mode);view.setToolTip('Library view mode');controls.addWidget(view);view.setVisible(key=='all')
         refresh_links=QPushButton('Refresh relationships');refresh_links.setIcon(outline_icon('refresh-cw'));refresh_links.setToolTip('Refresh explicit AniList anime relationships');refresh_links.setVisible(key=='all' and scope=='normal');controls.addWidget(refresh_links)
         scan_review=QPushButton('Scanner Review');scan_review.clicked.connect(lambda:self.show_scanner_review(scope=scope));controls.addWidget(scan_review)
+        from .editions_ui import manage_library_editions
+        edition_manage=QPushButton('Editions');edition_manage.setObjectName('libraryEditions');edition_manage.clicked.connect(lambda:manage_library_editions(self,scope));controls.addWidget(edition_manage)
         relation_status=QLabel('The Franchises view groups titles using explicit AniList relationships.');relation_status.setObjectName('relationshipStatus');relation_status.setWordWrap(True);relation_status.setVisible(key=='all' and scope=='normal');outer.addWidget(relation_status)
         self._library_relation_label=weakref.ref(relation_status)
         def refresh_relationships():
@@ -2217,7 +2226,7 @@ class Window(MetadataQueueMixin,ScannerReviewMixin,AiringUpdatesMixin,HubMixin,L
         db_started=time.perf_counter()
         cache_state="cached/reused"
         if self._library_cache_dirty or self._library_rows_cache is None:
-            rows=self.db.anime_list(); self._library_rows_cache=rows; self._library_cache_dirty=False
+            rows=self.db.logical_anime_list(); self._library_rows_cache=rows; self._library_cache_dirty=False
             cache_state="first load" if requested not in self._view_loads else "rebuilt"
         else: rows=self._library_rows_cache
         from .library_franchises import metadata as library_metadata
@@ -2293,7 +2302,7 @@ class Window(MetadataQueueMixin,ScannerReviewMixin,AiringUpdatesMixin,HubMixin,L
             search_delay.stop()
             current_stamp = self.db.change_stamp()
             if current_stamp != projection_stamp:
-                rows = self.db.anime_list()
+                rows = self.db.logical_anime_list()
                 normal_rows, catalog, titles, status_map = project(rows)
                 projection_stamp = current_stamp
             generation["value"]+=1; active_generation=generation["value"]
@@ -2304,9 +2313,9 @@ class Window(MetadataQueueMixin,ScannerReviewMixin,AiringUpdatesMixin,HubMixin,L
             self.library_context.update(category_filter=category_name,state_filter=state.currentText() if state.currentIndex() else None,sort_mode=sort.currentText(),search_text=search.text(),genre=genre_filter.currentText() if genre_filter.currentIndex() else None)
             from .library_filters import matches_category
             state_name = state.currentText()
-            visible=[r for r in normal_rows if query in titles[r["id"]] and
+            visible=[r for r in normal_rows if (query in titles[r["id"]] or query in (dict(r).get("edition_search") or "").casefold()) and
                      matches_category(r,catalog[r["id"]],category_name,status_map.get(f"local:{r['id']}",status_map.get(row_key(r)))) and
-                     (r["personal_rating_units"] is None if state_name=="Unrated" else self._state_matches(r,state_name))]
+                     (r["personal_rating_units"] is None if state_name=="Unrated" else edition_filter(r,state_name) if state_name in FILTERS else self._state_matches(r,state_name))]
             selected=status_group.checkedButton().text()
             visible=[r for r in visible if
                 (selected=='All' or status_map.get(f"local:{r['id']}",status_map.get(row_key(r)))==selected
@@ -2391,7 +2400,7 @@ class Window(MetadataQueueMixin,ScannerReviewMixin,AiringUpdatesMixin,HubMixin,L
         _append_playback_log(f"Airing opened main_window_size={self.width()}x{self.height()} page_size={page.width()}x{page.height()} viewport_size={scroll.viewport().width()}x{scroll.viewport().height()}")
         self._schedule_airing_reflow()
         status=QLabel("Vee is checking the current AniList season…"); status.setObjectName("muted"); outer.addWidget(status)
-        rows=self.db.anime_list(); by_anilist=unique_anilist_rows([row for row in rows if self.db.anime_scope(row,fresh=False)=="normal"])
+        rows=self.db.logical_anime_list(); by_anilist=unique_anilist_rows([row for row in rows if self.db.anime_scope(row,fresh=False)=="normal"])
 
         rendered={"value":False}
         def render(catalog,source):
@@ -2473,7 +2482,7 @@ class Window(MetadataQueueMixin,ScannerReviewMixin,AiringUpdatesMixin,HubMixin,L
     def show_airing_all(self,heading,items,query_spec=None,initial_page_result=None):
         session_id=time.monotonic_ns(); self._airing_session_id=session_id
         self.current_view="airing_all"; self.current_anime_id=None; self._set_active_nav("airing")
-        items=list(items); rows=self.db.anime_list(); by_anilist=unique_anilist_rows(rows); item_map={int(item["id"]):item for item in items}
+        items=list(items); rows=self.db.logical_anime_list(); by_anilist=unique_anilist_rows(rows); item_map={int(item["id"]):item for item in items}
         page=QWidget(); outer=QVBoxLayout(page); outer.setContentsMargins(22,18,22,18); self._top_header(outer)
         top=QHBoxLayout(); back=QPushButton("←  Airing"); back.clicked.connect(self.show_airing); top.addWidget(back); title=QLabel(heading); title.setObjectName("title"); top.addWidget(title); top.addStretch(); outer.addLayout(top)
         filters=QHBoxLayout(); search=QLineEdit(); search.setPlaceholderText("Filter titles…"); filters.addWidget(search,2)
@@ -2684,10 +2693,12 @@ class Window(MetadataQueueMixin,ScannerReviewMixin,AiringUpdatesMixin,HubMixin,L
                 (state=="Has Extras" and (row["extras_count"] or 0)>0) or (state=="Favorites" and row["favorite"]))
 
     def show_detail(self, anime_id):
+        anime_id=self.db.editions.logical_id(anime_id)
         detail_started=time.perf_counter()
         anime=self.db.anime(anime_id)
         if not anime:return self.show_home()
-        media=self.db.media(anime_id);metadata=json.loads(anime["metadata_json"] or "{}")
+        edition_id=self.db.editions.chosen(anime_id,selected=True) if self.db.editions.group(anime_id) else None
+        media=self.db.playback_media(anime_id,edition_id);metadata=json.loads(anime["metadata_json"] or "{}")
         scope=self.db.anime_scope(anime)
         if not self._organization_allowed(scope):return
         self.current_view="detail";self.current_anime_id=anime_id
@@ -2712,12 +2723,14 @@ class Window(MetadataQueueMixin,ScannerReviewMixin,AiringUpdatesMixin,HubMixin,L
         synopsis=QLabel(metadata.get("description") or "No online metadata matched yet."); synopsis.setWordWrap(True); synopsis.setMaximumWidth(760); content.addWidget(synopsis)
         status=self.db.manual_status(scope,anime_id=anime_id)
         available=any(m["present"] for m in normal);content.addWidget(QLabel("Anime · In Vault" if available else "Anime · Missing / unavailable · history preserved"))
-        progress_text=QLabel(f"{watched} / {len(normal)} watched"); progress_text.setObjectName("section"); content.addWidget(progress_text)
-        progress=QProgressBar(); progress.setRange(0,max(len(normal),1)); progress.setValue(watched); progress.setTextVisible(False); progress.setMaximumWidth(760); content.addWidget(progress)
-        actions=QHBoxLayout(); next_episode=self.db.next_unwatched(anime_id)
+        logical_watched,logical_total=self.db.anime_progress(anime_id) if self.db.editions.group(anime_id) else (watched,len(normal))
+        progress_text=QLabel(f"{logical_watched} / {logical_total} watched"); progress_text.setObjectName("section"); content.addWidget(progress_text)
+        progress=QProgressBar(); progress.setRange(0,max(logical_total,1)); progress.setValue(logical_watched); progress.setTextVisible(False); progress.setMaximumWidth(760); content.addWidget(progress)
+        actions=QHBoxLayout(); next_episode=self.db.next_unwatched(anime_id,edition_id)
         if next_episode:
-            continue_button=QPushButton(f"▶  Continue Episode {display_episode(next_episode)}"); continue_button.setObjectName("primary"); continue_button.clicked.connect(lambda:self.continue_episode(anime_id)); actions.addWidget(continue_button)
-        folder=QPushButton("▣  Open Folder"); folder.clicked.connect(lambda:self.open_folder(anime["root_path"])); actions.addWidget(folder)
+            continue_button=QPushButton(f"▶  Continue Episode {display_episode(next_episode)}"); continue_button.setObjectName("primary"); continue_button.clicked.connect(lambda:self.continue_episode(anime_id,edition_id)); actions.addWidget(continue_button)
+        source=self.db.anime(edition_id) if edition_id else anime
+        folder=QPushButton("▣  Open Folder"); folder.clicked.connect(lambda:self.open_folder(source["root_path"])); actions.addWidget(folder)
         favorite=QPushButton("♥  Favorited" if anime["favorite"] else "♡  Favorite"); favorite.clicked.connect(lambda:self.toggle_favorite(anime_id,not anime["favorite"])); actions.addWidget(favorite);actions.addWidget(self._detail_collections_button(scope,anime_id=anime_id)); actions.addStretch(); content.addLayout(actions); from .ratings import rating_control; content.addWidget(rating_control(self,scope,"ANIME",anime_id)); hero_layout.addLayout(content,1); outer.addWidget(hero)
 
         content.addWidget(self._direct_status_controls(scope,anime_id=anime_id))
@@ -2728,9 +2741,11 @@ class Window(MetadataQueueMixin,ScannerReviewMixin,AiringUpdatesMixin,HubMixin,L
         if chips.count():outer.addLayout(chips)
         utility=QHBoxLayout(); all_watched=QPushButton("Mark All Watched"); all_watched.clicked.connect(lambda:self.mark_all(anime_id,True)); utility.addWidget(all_watched)
         all_unwatched=QPushButton("Mark All Unwatched"); all_unwatched.clicked.connect(lambda:self.mark_all(anime_id,False)); utility.addWidget(all_unwatched)
-        details=QPushButton('View Scan Details');details.clicked.connect(lambda:self.show_scanner_review(anime_id,self.db.anime_scope(anime_id)));utility.addWidget(details)
-        match=QPushButton("Match / Change AniList Entry"); match.clicked.connect(lambda:self.match_anime(anime_id,anime["title"])); utility.addWidget(match); utility.addStretch(); outer.addLayout(utility)
+        details=QPushButton('View Scan Details');details.clicked.connect(lambda:self.show_scanner_review(edition_id or anime_id,self.db.anime_scope(anime_id)));utility.addWidget(details)
+        match=QPushButton("Match / Change AniList Entry"); match.clicked.connect(lambda:self.match_anime(edition_id or anime_id,anime["title"])); utility.addWidget(match); utility.addStretch(); outer.addLayout(utility)
 
+        from .editions_ui import editions_section
+        editions_section(self,outer,anime_id,edition_id)
         lists=QHBoxLayout(); episodes=ContainedListWidget(); extras=ContainedListWidget(); next_id=next_episode["id"] if next_episode else None
         for m in media:
             if m["kind"]=="episode":
@@ -2793,8 +2808,18 @@ class Window(MetadataQueueMixin,ScannerReviewMixin,AiringUpdatesMixin,HubMixin,L
         self.db.set_watched(media_id,watched); self._library_cache_dirty=True
         self._maybe_sync_anilist_progress(anime_id,"manual watched" if watched else "manual unwatched",allow_decrease=not watched); self.show_detail(anime_id)
 
-    def continue_episode(self,anime_id):
-        episode=self.db.next_unwatched(anime_id)
+    def continue_episode(self,anime_id,edition_id=None):
+        episode=self.db.next_unwatched(anime_id,edition_id)
+        group=self.db.editions.group(anime_id)
+        if episode and group and edition_id is None and episode['anime_id']!=group['default_id']:
+            self.statusBar().showMessage('Preferred edition unavailable for this episode; using a mapped available edition.',7000)
+        if episode and edition_id is None and self.db.editions.group(anime_id) and not Path(episode['path']).is_file():
+            keys={l['episode_key'] for l in self.db.editions.snapshot()['links'].get(episode['id'],[])}
+            for member in self.db.editions.members(anime_id):
+                candidates=self.db.playback_media(anime_id,member['id'])
+                alternative=next((m for m in candidates if m['present'] and m['kind']=='episode' and Path(m['path']).is_file() and keys & {l['episode_key'] for l in self.db.editions.snapshot()['links'].get(m['id'],[])}),None)
+                if alternative:
+                    episode=alternative;self.statusBar().showMessage('Preferred edition unavailable; continuing an available mapped edition.',6000);break
         if episode: self.play(episode["path"],episode["id"],anime_id)
 
     def open_folder(self,path):
@@ -3142,13 +3167,19 @@ class Window(MetadataQueueMixin,ScannerReviewMixin,AiringUpdatesMixin,HubMixin,L
         _append_playback_log(f'Shutdown elapsed_ms={(time.perf_counter()-self._shutdown_started)*1000:.0f} blocking_waits=0')
 
     def play(self,path,media_id=None,anime_id=None):
+        if anime_id is not None and self.db.editions.group(anime_id):
+            anime_id=self.db.editions.logical_id(anime_id)
+            media=self.db.media_by_id(media_id) if media_id is not None else None
+            if media and self.db.editions.same(anime_id,media['anime_id']):self.db.editions.set_choice(anime_id,media['anime_id'])
         if self.db.setting("default_player","Integrated AniVault Player")=="External VLC": self.play_external(path,media_id,anime_id)
         else: self.play_integrated(path,media_id,anime_id)
 
     def _local_anime_allowed(self,anime_id=None,media_id=None,path=None):
         row=self.db.media_by_id(media_id) if media_id is not None else self.db.connection.execute('SELECT * FROM media WHERE path=?',(str(path),)).fetchone() if path else None
         if row:
-            if anime_id is not None and row['anime_id']!=anime_id:return False
+            member=self.db.editions.snapshot()['members'].get(row['anime_id'])
+            if member and member['removed']:return False
+            if anime_id is not None and row['anime_id']!=anime_id and not self.db.editions.same(anime_id,row['anime_id']):return False
             anime_id=row['anime_id']
         scope=self.db.anime_scope(anime_id) if anime_id is not None else 'normal'
         return scope is not None and self._organization_allowed(scope)
@@ -3157,6 +3188,9 @@ class Window(MetadataQueueMixin,ScannerReviewMixin,AiringUpdatesMixin,HubMixin,L
         if not self._local_anime_allowed(anime_id,media_id,path):return
         if not Path(path).exists(): AniVaultDialog.alert(self,"Media Unavailable",f"This file no longer exists:\n{path}"); return
         media=self.db.media_by_id(media_id) if media_id is not None else None
+        if media and anime_id is not None and self.db.editions.group(anime_id):
+            anime_id=self.db.editions.logical_id(anime_id)
+            self.db.editions.set_choice(anime_id,media['anime_id'])
         anime=self.db.anime(anime_id) if anime_id is not None else None
         resume_ms=(media["resume_position_ms"] or 0) if media else 0
         if resume_ms>=30000:

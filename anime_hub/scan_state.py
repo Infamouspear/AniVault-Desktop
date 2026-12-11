@@ -76,10 +76,16 @@ def source_id(db,path,parsed,files,category,snapshot=None):
         # Only filesystem identities can prove a rename. Similar names/size never merge sources.
         identities={file_identity(f) for f in files if f.suffix.lower() in VIDEO_EXTS}-{None}
         snapshot=snapshot or source_snapshot(db)
+        from .editions import edition_parent
+        parent=edition_parent(path)
+        narrowed=[r for r in snapshot['rows'] if parent and path_key(r['root_path'])==path_key(parent)
+                  and r['id'] not in snapshot['claimed'] and identities and identities==snapshot['signatures'].get(r['id'])]
+        if len(narrowed)==1:
+            found=narrowed[0];snapshot['claimed'].add(found['id'])
         previous={r['id']:r for r in snapshot['rows'] if r['id'] in snapshot['missing'] and r['id'] not in snapshot['claimed']}
         directory_identity=file_identity(path)
         evidence=[identifier for identifier in previous if (directory_identity and previous[identifier]['source_identity']==directory_identity) or (identities and identities==snapshot['signatures'].get(identifier))]
-        if len(evidence)==1:
+        if found is None and len(evidence)==1:
             found=previous[evidence[0]];snapshot['claimed'].add(found['id'])
     identity=found['identity'] if found else 'source:'+hashlib.sha256(path_key(path).encode()).hexdigest()[:28]
     identifier=db.upsert_anime(identity,parsed.title,parsed.alternate_title,category,str(path),path.name,parsed.title,parsed.season if parsed.season_explicit else None,parsed.year)
@@ -217,5 +223,5 @@ def flag_duplicate_matches(db):
     for rows in groups.values():
         for row in rows:
             saved=source_state(db,row['id']);warnings=[w for w in safe_json(saved['warnings']) or [] if w!=marker]
-            if len(rows)>1:warnings.append(marker)
+            if len({db.editions.logical_id(r['id']) for r in rows})>1:warnings.append(marker)
             db.connection.execute('UPDATE scan_sources SET warnings=? WHERE anime_id=?',(json.dumps(warnings),row['id']))

@@ -47,11 +47,17 @@ class Entity:
 
 class Organization:
     def __init__(self,db,manga_store,scope='normal'):
+        store=db.editions;previous=getattr(store,'_projection_snapshot',None)
+        store._projection_snapshot=store.snapshot()
+        try:self._build(db,manga_store,scope)
+        finally:store._projection_snapshot=previous
+
+    def _build(self,db,manga_store,scope):
         self.db=db;self.manga=manga_store;self.scope=scope;self.entities={};self.by_key={};self.local_by_key={}
         availability=dict(db.connection.execute("SELECT anime_id,SUM(CASE WHEN present=1 AND kind='episode' THEN 1 ELSE 0 END) FROM media GROUP BY anime_id"))
-        anime_rows=db.anime_list();scopes=db.anime_scope_map(anime_rows)
-        self.private_anilist_ids={row['anilist_id'] for row in db.anime_list(include_retired=True) if db.anime_scope(row,fresh=False)=='restricted' and row['anilist_id']}
+        anime_rows=db.logical_anime_list();scopes=db.anime_scope_map(anime_rows)
         all_rows=db.anime_list(include_retired=True)
+        self.private_anilist_ids={row['anilist_id'] for row in all_rows if db.anime_scope(row,fresh=False)=='restricted' and row['anilist_id']}
         active_ids={r['anilist_id'] for r in anime_rows if r['anilist_id']}
         self.retired_aliases={'anilist:'+str(r['anilist_id']) for r in all_rows if not r['active'] and r['anilist_id'] and r['anilist_id'] not in active_ids}
         manga_active={r['id'] for r in manga_store.series_list(scope)}
@@ -61,12 +67,13 @@ class Organization:
             row=dict(row);item=metadata(row['metadata_json'])
             row['metadata_json']=json.dumps(item)
             row['display_title']=display_title(item) if item.get('title') else row.get('parsed_search_title') or row['title']
-            row['available_count']=availability.get(row['id'],0)
+            row['available_count']=row.get('available_count',availability.get(row['id'],0))
             if scopes[row['id']] != scope:continue
             item['isAdult'] = scope == 'restricted'
             item={**item,'type':'ANIME'}
             key=f"local:{row['id']}";aliases={key}
             if row['anilist_id']:aliases.add(f"anilist:{row['anilist_id']}")
+            if row['id']<0:aliases.update('local:'+str(r['id']) for r in db.editions.members(row['id']))
             self._local(Entity(key,'ANIME',scope,item,row,aliases))
         for row in manga_store.series_list(scope):
             item=metadata(row['metadata_json']);item={**item,'type':'MANGA','isAdult':scope=='restricted'}
@@ -90,7 +97,7 @@ class Organization:
         status_keys={r['entity_key']:r['status'] for r in statuses}
         for entity in self.local_by_key.values():
             remote='anilist:'+str(entity.local.get('anilist_id'))
-            entity.status=status_keys.get(entity.key,status_keys.get(remote))
+            entity.status=status_keys.get(entity.key) if entity.local['id']<0 and entity.media_type=='ANIME' else status_keys.get(entity.key,status_keys.get(remote))
             entity.saved=remote in self.explicit_saved
         counts={}
         for entity in self.local_by_key.values():
@@ -129,7 +136,7 @@ class Organization:
         if key in self.retired_aliases and key not in self.explicit_saved:return None
         item=metadata(item)
         if key.startswith(('local:','manga:')):
-            return self.local_by_key.get(('MANGA' if key.startswith('manga:') else 'ANIME',key))
+            return self.local_by_key.get(('MANGA' if key.startswith('manga:') else 'ANIME',key)) or self.by_key.get(('ANIME',key))
         if key.startswith('anilist:'):
             locals=[e for (kind,alias),e in self.local_by_key.items() if str(e.local.get('anilist_id'))==key.split(':',1)[1] and (not item or kind==media_type(item))]
             if len(locals)>1:
@@ -179,7 +186,7 @@ class Organization:
             if not entity.local and not entity.saved:continue
             item=entity.item;title=item.get('title') or {}
             aliases=list(title.values()) if isinstance(title,dict) else [title]
-            haystack=' '.join(str(value) for value in [entity.title,*aliases,*(item.get('synonyms') or []),*(item.get('genres') or []),*entity.aliases] if value).casefold()
+            haystack=' '.join(str(value) for value in [entity.title,*aliases,*(item.get('synonyms') or []),*(item.get('genres') or []),*entity.aliases,entity.local.get('edition_search','') if entity.local else ''] if value).casefold()
             if all(term in haystack for term in terms):results.append(entity)
         return sorted(results,key=lambda entity:entity.title.casefold())
 

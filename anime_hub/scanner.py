@@ -40,7 +40,9 @@ def discover_series_roots(root: Path, child_log: list[str] | None = None):
         meaningful=[p for p in children if not is_structural_folder(p.name)]
         seasons=[p for p in children if re.fullmatch(r'(?i)(?:season|s)\s*0*\d+(?:\s+part\s*\d+)?',p.name)]
         direct=any(p.is_file() and p.suffix.lower() in VIDEO_EXTS for p in folder.iterdir())
-        if not direct and (len(meaningful)>1 or len(seasons)>1 or (len(meaningful)==1 and BUNDLE_MARKER.search(folder.name))):
+        from .editions import edition_parent
+        edition_children=any(edition_parent(p)==folder for p in meaningful)
+        if not direct and (edition_children or len(meaningful)>1 or len(seasons)>1 or (len(meaningful)==1 and BUNDLE_MARKER.search(folder.name))):
             child_log.append(f'CONTAINER: {folder}')
             for child in children:
                 if child in meaningful or child in seasons:
@@ -104,11 +106,11 @@ def select_episode_versions(db, anime_id, media):
 
 
 def _scan(root: Path, db, progress=lambda *_: None, diagnostics_path: Path | None = None,
-         metadata_status=lambda _message: None, should_cancel=lambda: False, *, match_online=True):
+         metadata_status=lambda _message: None, should_cancel=lambda: False, *, match_online=True, release=None):
     child_log: list[str] = []
     from .reconciliation import inventory
     before=inventory(root,should_cancel)
-    roots = list(discover_series_roots(root, child_log))
+    roots = [SeriesRoot('Other',Path(release))] if release is not None else list(discover_series_roots(root, child_log))
     diagnostics = [f"AniVault scanner diagnostics — {datetime.now(timezone.utc).isoformat()}",
                    f"Library root: {root}", ""]
     if not root.is_dir():
@@ -129,6 +131,10 @@ def _scan(root: Path, db, progress=lambda *_: None, diagnostics_path: Path | Non
         category, release = series.category, series.path
         parent_candidates = tuple(p.name for p in release.parents if p != root and p.name.casefold() not in CATEGORY_NAMES)
         parsed_title = parse_title(release.name, parent_candidates)
+        from .editions import edition_parent
+        parent=edition_parent(release)
+        if parent and parent!=root:
+            parsed_title=parse_title(parent.name,tuple(p.name for p in parent.parents if p!=root))
         media_files = [p for p in release.rglob("*") if p.is_file() and
                        p.suffix.lower() in VIDEO_EXTS | AUDIO_EXTS | IMAGE_EXTS]
         anime_id = state.source_id(db,release,parsed_title,media_files,category,original_sources)
@@ -247,6 +253,8 @@ def _scan(root: Path, db, progress=lambda *_: None, diagnostics_path: Path | Non
 
     state.flag_duplicate_matches(db)
     db.finish_scan()
+    from .editions import auto_group
+    auto_group(db,root)
     db.last_scan_completed=True
     from . import metadata_jobs as jobs
     from .anilist_transport import configure
@@ -264,12 +272,12 @@ def _scan(root: Path, db, progress=lambda *_: None, diagnostics_path: Path | Non
     return len(roots)
 
 
-def scan(root,db,progress=lambda *_:None,diagnostics_path=None,metadata_status=lambda _:None,should_cancel=lambda:False,*,match_online=True):
+def scan(root,db,progress=lambda *_:None,diagnostics_path=None,metadata_status=lambda _:None,should_cancel=lambda:False,*,match_online=True,release=None):
     from .reconciliation import ScanCancelled,ScanChanged,unavailable
     root=Path(root)
     db.last_scan_completed=False
     try:
-        return _scan(root,db,progress,diagnostics_path,metadata_status,should_cancel,match_online=match_online)
+        return _scan(root,db,progress,diagnostics_path,metadata_status,should_cancel,match_online=match_online,release=release)
     except ScanCancelled:
         db.connection.rollback();metadata_status('Scan cancelled; existing library retained.');return 0
     except ScanChanged:
@@ -281,3 +289,8 @@ def scan(root,db,progress=lambda *_:None,diagnostics_path=None,metadata_status=l
         return 0
     except Exception:
         db.connection.rollback();raise
+
+
+def scan_release(folder,db):
+    """The same V2 classification/reconciliation, restricted to one chosen source."""
+    return scan(folder,db,match_online=False,release=folder)

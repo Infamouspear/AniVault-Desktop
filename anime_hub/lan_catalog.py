@@ -33,7 +33,8 @@ class Catalog:
         self.data_dir = Path(data_dir).resolve()
 
     def anime(self, identity):
-        row = self.db.anime(identity)
+        logical=self.db.editions.logical_id(identity)
+        row = self.db.anime(logical)
         if row is None or not row['active'] or self.db.anime_scope(row) != self.scope:
             raise APIError(404, 'title_not_found')
         return dict(row)
@@ -48,6 +49,10 @@ class Catalog:
         row = self.db.media_by_id(identity)
         if row is None or row['kind'] == 'ignore':
             raise APIError(404, 'media_not_found')
+        member=self.db.editions.snapshot()['members'].get(row['anime_id'])
+        if member and member['removed']:raise APIError(404,'media_not_found')
+        physical=self.db.connection.execute('SELECT * FROM anime WHERE id=?',(row['anime_id'],)).fetchone()
+        if not physical or not physical['active'] or self.db.anime_scope(physical,fresh=False)!=self.scope:raise APIError(404,'media_not_found')
         self.anime(row['anime_id'])
         return dict(row)
 
@@ -65,7 +70,7 @@ class Catalog:
             genres=info.get('genres', []), format=info.get('format'), scope=self.scope)
         if kind == 'anime':
             watched, total = self.db.anime_progress(row['id'])
-            result.update(progress={'watched': watched, 'total': total}, status=self.db.manual_status(self.scope, anime_id=row['id']))
+            result.update(edition_count=row.get('edition_count',1),progress={'watched': watched, 'total': total}, status=self.db.manual_status(self.scope, anime_id=row['id']))
         else:
             result.update(progress=fields(row, ('completed_count', 'item_count', 'progress', 'last_read')), status=row.get('manual_status'))
         base = '/api/v1/' + ('restricted/' if self.scope == 'restricted' else '')
@@ -74,7 +79,7 @@ class Catalog:
 
     def anime_list(self):
         result = []
-        for row in self.db.anime_list():
+        for row in self.db.logical_anime_list():
             try:
                 result.append(self.title(self.anime(row['id']), 'anime'))
             except APIError:
@@ -91,7 +96,10 @@ class Catalog:
         return result
 
     def episode(self, row):
-        return fields(row, ('id', 'anime_id', 'kind', 'season', 'episode', 'episode_label', 'present', 'watched', 'resume_position_ms', 'watched_at'))
+        result=fields(row, ('id', 'anime_id', 'kind', 'season', 'episode', 'episode_label', 'present', 'watched', 'resume_position_ms', 'watched_at'))
+        logical=self.db.editions.logical_id(row['anime_id'])
+        if logical<0:result.update(anime_id=logical,edition_id=row['anime_id'])
+        return result
 
     def volume(self, row):
         return fields(row, ('id', 'series_id', 'volume', 'chapter', 'display_name', 'source_type', 'present', 'current_page', 'total_pages', 'completed', 'percent_complete', 'last_read_at'))
@@ -162,7 +170,7 @@ class Catalog:
                 raise APIError(404, 'route_not_found')
             kind = route[0]
             row = self.anime(identity) if kind == 'anime' else self.series(identity)
-            items = [self.episode(r) for r in self.db.media(identity)] if kind == 'anime' else [self.volume(r) for r in self.manga.items(identity)]
+            items = [self.episode(r) for r in self.db.playback_media(row['id'])] if kind == 'anime' else [self.volume(r) for r in self.manga.items(identity)]
             if len(route) == 2:
                 return {**self.title(row, kind), 'items': items}
             if len(route) == 3 and route[2] in {'episodes', 'volumes', 'progress'}:
@@ -219,7 +227,7 @@ class Catalog:
 
     def media_path(self, identity):
         row = self.media(identity)
-        anime = self.anime(row['anime_id'])
+        anime = self.db.connection.execute('SELECT * FROM anime WHERE id=?',(row['anime_id'],)).fetchone()
         path = Path(row['path']).resolve()
         if not row['present'] or not path.is_file() or not path.is_relative_to(Path(anime['root_path']).resolve()) or path.suffix.lower() not in {'.mp4', '.mkv', '.avi', '.mov', '.webm', '.m4v', '.ts', '.m2ts', '.wmv'}:
             raise APIError(404, 'media_unavailable')

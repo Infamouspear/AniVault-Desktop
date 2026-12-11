@@ -120,7 +120,7 @@ class LibraryFranchiseMixin:
         cached=getattr(self,'_library_franchise_cache',{})
         if cached.get('stamp')!=stamp:
             rows=[]
-            for row in self.db.anime_list():
+            for row in self.db.logical_anime_list():
                 if self.db.anime_scope(row)==scope:
                     row=dict(row);row['metadata_json']=json.dumps({**metadata(row),'isAdult':scope=='restricted'});rows.append(row)
             cached={'stamp':stamp,'groups':build_franchises(rows,getattr(self,'_library_relation_data',{}),scope)};self._library_franchise_cache=cached
@@ -151,7 +151,7 @@ class LibraryFranchiseMixin:
             return
         if time.time()<self._discover_cooldown_until:
             self._relationship_notice('AniList is rate-limiting requests. Existing franchise groups are kept; try again shortly.');return
-        ids=sorted({int(row['anilist_id']) for row in self.db.anime_list() if isinstance(row['anilist_id'],int) and row['anilist_id']>0 and self.db.anime_scope(row,fresh=False)=='normal' and (force or time.time()-self._library_relation_dates.get(str(row['anilist_id']),0)>7*86400)})
+        ids=sorted({int(row['anilist_id']) for row in self.db.logical_anime_list() if isinstance(row['anilist_id'],int) and row['anilist_id']>0 and self.db.anime_scope(row,fresh=False)=='normal' and (force or time.time()-self._library_relation_dates.get(str(row['anilist_id']),0)>7*86400)})
         if not ids:
             self._relationship_notice(f'{len(self._library_franchises())} franchise groups. Match titles to AniList if no relationships are available.');return
         batch=ids[:20];self._library_relations_loading=True
@@ -203,7 +203,7 @@ class LibraryFranchiseMixin:
 
     def show_library_franchise(self,local_ids,scope='normal',displayed_group=None):
         if not self._organization_allowed(scope):return
-        rows=[row for row in self.db.anime_list() if row['id'] in local_ids and self.db.anime_scope(row)==scope]
+        rows=[row for row in self.db.logical_anime_list() if row['id'] in local_ids and self.db.anime_scope(row)==scope]
         if len(rows)==1:
             self.show_detail(rows[0]['id']);return
         if not rows:

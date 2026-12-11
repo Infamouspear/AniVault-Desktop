@@ -93,6 +93,7 @@ CREATE TABLE IF NOT EXISTS restricted_source_history (
 
 class Database:
     def __init__(self, path: Path):
+        self._editions_ready=False
         self.path = path
         path.parent.mkdir(parents=True, exist_ok=True)
         self.connection = sqlite3.connect(path)
@@ -114,6 +115,21 @@ class Database:
         from .metadata_jobs import migrate as migrate_metadata
         migrate_metadata(self)
         self.connection.executescript("CREATE INDEX IF NOT EXISTS manual_status_list ON manual_status(scope,status,updated_at DESC); CREATE INDEX IF NOT EXISTS collection_entries_added ON collection_entries(collection_id,added_at DESC);")
+        from .editions import migrate as migrate_editions
+        migrate_editions(self)
+        self._editions_ready=True
+
+    @property
+    def editions(self):
+        from .editions import Editions
+        if not hasattr(self,'_edition_store'):self._edition_store=Editions(self)
+        return self._edition_store
+
+    def logical_anime_list(self,include_retired=False):
+        return self.editions.project(self.anime_list(include_retired))
+
+    def playback_media(self,anime_id,edition_id=None):
+        return self.editions.playback_rows(anime_id,edition_id) if self.editions.group(anime_id) else self.media(anime_id)
 
     def _migrate(self):
         source_columns={row[1] for row in self.connection.execute("PRAGMA table_info(restricted_source_saved)")}
@@ -475,12 +491,15 @@ class Database:
         Requests(self).reconcile_available()
 
     def personal_rating(self, kind, identifier):
+        if kind=='ANIME' and self.editions.group(identifier):return self.editions.group(identifier)['state'].get('personal_rating_units')
         table={'ANIME':'anime','MANGA':'manga_series'}[kind]
         row=self.connection.execute(f'SELECT personal_rating_units FROM {table} WHERE id=?',(identifier,)).fetchone()
         return row[0] if row else None
 
     def set_personal_rating(self, kind, identifier, value):
         from .ratings import rating_units
+        if kind=='ANIME' and self.editions.group(identifier):
+            self.editions.set_shared(identifier,personal_rating_units=rating_units(value));return
         table={'ANIME':'anime','MANGA':'manga_series'}[kind]
         with self.connection:
             self.connection.execute(f'UPDATE {table} SET personal_rating_units=? WHERE id=?',(rating_units(value),identifier))
@@ -493,7 +512,9 @@ class Database:
           FROM anime a LEFT JOIN media m ON m.anime_id=a.id AND m.present=1 WHERE (? OR a.active=1) GROUP BY a.id ORDER BY a.title COLLATE NOCASE""",(int(include_retired),)).fetchall()
 
     def anime(self, anime_id):
-        return self.connection.execute("SELECT * FROM anime WHERE id=?", (anime_id,)).fetchone()
+        if anime_id is not None and anime_id<0:return self.editions.logical_row(anime_id)
+        row=self.connection.execute("SELECT * FROM anime WHERE id=?", (anime_id,)).fetchone()
+        return self.editions.decorate_source(row) if getattr(self,'_editions_ready',None) is not False else row
 
     def change_stamp(self):
         """Include commits from scanner/other connections when caching UI projections."""
@@ -561,6 +582,8 @@ class Database:
         raise ValueError("An anime identity is required.")
 
     def entity_key_for_anime(self,anime_id):
+        logical=self.editions.logical_id(anime_id)
+        if logical<0:return f'local:{logical}'
         row=self.anime(anime_id)
         if not row:raise ValueError("Anime no longer exists.")
         shared=row["anilist_id"] and self.connection.execute("SELECT count(*) FROM anime WHERE anilist_id=? AND active=1",(row["anilist_id"],)).fetchone()[0]>1
@@ -569,10 +592,15 @@ class Database:
     def collections(self, sort="Recently Created",scope="normal"):
         order={"Name":"c.name COLLATE NOCASE", "Recently Updated":"c.updated_at DESC",
                "Recently Created":"c.created_at DESC"}.get(sort,"c.created_at DESC")
-        return self.connection.execute(f"""SELECT c.*, COUNT(ce.entity_key) item_count,
+        rows=self.connection.execute(f"""SELECT c.*, COUNT(ce.entity_key) item_count,
           (SELECT x.metadata_json FROM collection_entries x WHERE x.collection_id=c.id ORDER BY x.added_at DESC LIMIT 1) preview_metadata
           FROM collections c LEFT JOIN collection_entries ce ON ce.collection_id=c.id
           WHERE c.scope=? GROUP BY c.id ORDER BY {order}""",(scope,)).fetchall()
+        if not rows or not self.editions.snapshot()['groups']:return rows
+        from .organization import Organization
+        from .manga_library import MangaStore
+        store=Organization(self,MangaStore(self),scope)
+        return [{**dict(row),'item_count':len(items),'preview_metadata':json.dumps(items[0].item) if items else '{}'} for row in rows for items in [store.collection(row['id'])]]
 
     def collection(self, collection_id):
         return self.connection.execute("SELECT * FROM collections WHERE id=?",(collection_id,)).fetchone()
@@ -606,6 +634,7 @@ class Database:
         self.connection.execute("DELETE FROM collections WHERE id=?",(collection_id,)); self.connection.commit()
 
     def add_to_collection(self, collection_id, anime_id):
+        anime_id=self.editions.logical_id(anime_id)
         anime=self.anime(anime_id)
         if not anime:return False
         collection=self.collection(collection_id)
@@ -621,12 +650,21 @@ class Database:
         self.connection.commit(); return bool(cursor.rowcount)
 
     def remove_from_collection(self, collection_id, anime_id):
+        anime_id=self.editions.logical_id(anime_id)
+        if anime_id<0:
+            keys=[f'local:{anime_id}',*[f"local:{r['id']}" for r in self.editions.members(anime_id,True)]]
+            row=self.anime(anime_id)
+            if row['anilist_id']:keys.append('anilist:'+str(row['anilist_id']))
+            with self.connection:
+                cursor=self.connection.executemany('DELETE FROM collection_entries WHERE collection_id=? AND entity_key=?',[(collection_id,key) for key in keys])
+            return bool(cursor.rowcount)
         key=self.entity_key_for_anime(anime_id);cursor=self.connection.execute("DELETE FROM collection_entries WHERE collection_id=? AND entity_key IN (?,?)",(collection_id,key,f'local:{anime_id}'))
         if cursor.rowcount:
             self.connection.execute("UPDATE collections SET updated_at=CURRENT_TIMESTAMP WHERE id=?",(collection_id,))
         self.connection.commit(); return bool(cursor.rowcount)
 
     def anime_collection_ids(self, anime_id):
+        anime_id=self.editions.logical_id(anime_id)
         key=self.entity_key_for_anime(anime_id)
         return {row[0] for row in self.connection.execute("SELECT collection_id FROM collection_entries WHERE entity_key IN (?,?)",(key,f'local:{anime_id}'))}
 
@@ -652,6 +690,7 @@ class Database:
         return {row[0] for row in self.connection.execute("SELECT collection_id FROM collection_entries WHERE entity_key=?",(entity_key,))}
 
     def set_manual_status(self,status,scope="normal",anime_id=None,item=None):
+        if anime_id is not None:anime_id=self.editions.logical_id(anime_id)
         allowed={"Watching","Completed","Planning","Paused","Dropped"}
         if anime_id is not None:
             anime=self.anime(anime_id)
@@ -673,6 +712,10 @@ class Database:
         self.connection.commit();return key
 
     def manual_status(self,scope="normal",anime_id=None,anilist_id=None):
+        if anime_id is not None:anime_id=self.editions.logical_id(anime_id)
+        if anime_id is not None and anime_id<0:
+            row=self.connection.execute('SELECT status FROM manual_status WHERE scope=? AND entity_key=?',(scope,f'local:{anime_id}')).fetchone()
+            return row[0] if row else None
         key=self._entity_key(anime_id,anilist_id)
         if anime_id is not None:
             row=self.anime(anime_id)
@@ -698,6 +741,13 @@ class Database:
         return items
 
     def collection_anime(self, collection_id, sort="Date Added"):
+        if self.editions.snapshot()['groups']:
+            from .organization import Organization
+            collection=self.collection(collection_id)
+            if not collection:return []
+            from .manga_library import MangaStore
+            rows=[e.local for e in Organization(self,MangaStore(self),collection['scope']).collection(collection_id) if e.local and e.media_type=='ANIME']
+            return sorted(rows,key=lambda r:r['title'].casefold()) if sort=='Title' else rows
         order={"Title":"a.title COLLATE NOCASE", "Year":"COALESCE(a.detected_year,0) DESC",
                "Recently Watched":"a.last_watched_at DESC", "Date Added":"ci.added_at DESC"}.get(sort,"ci.added_at DESC")
         return self.connection.execute(f"""SELECT a.*, ci.added_at collection_added_at,
@@ -720,6 +770,9 @@ class Database:
         return result
 
     def franchises(self):
+        if self.editions.snapshot()['groups']:
+            rows=self.connection.execute('SELECT * FROM franchises ORDER BY name COLLATE NOCASE').fetchall()
+            return [{**dict(row),'item_count':len(members),'preview_metadata':members[0]['metadata_json'] if members else '{}'} for row in rows for members in [self.franchise_anime(row['id'])]]
         return self.connection.execute("""SELECT f.*,COUNT(fi.anime_id) item_count,
           (SELECT a.metadata_json FROM franchise_items x JOIN anime a ON a.id=x.anime_id
            WHERE x.franchise_id=f.id ORDER BY x.sort_order LIMIT 1) preview_metadata
@@ -746,31 +799,45 @@ class Database:
         except sqlite3.IntegrityError as exc: raise ValueError(f'A franchise named "{name}" already exists.') from exc
 
     def delete_franchise(self,franchise_id):
+        self.connection.execute('DELETE FROM edition_franchises WHERE franchise_id=?',(franchise_id,))
         self.connection.execute("DELETE FROM franchises WHERE id=?",(franchise_id,)); self.connection.commit()
 
     def anime_franchise(self,anime_id):
+        anime_id=self.editions.logical_id(anime_id)
+        if anime_id<0:return self.connection.execute('SELECT f.*,e.sort_order,e.relation_type FROM edition_franchises e JOIN franchises f ON f.id=e.franchise_id WHERE e.group_id=?',(-anime_id,)).fetchone()
         return self.connection.execute("""SELECT f.*,fi.sort_order,fi.relation_type FROM franchise_items fi
           JOIN franchises f ON f.id=fi.franchise_id WHERE fi.anime_id=?""",(anime_id,)).fetchone()
 
     def add_to_franchise(self,franchise_id,anime_id,relation_type=""):
+        anime_id=self.editions.logical_id(anime_id)
         existing=self.anime_franchise(anime_id)
         if existing:
             if existing["id"]==franchise_id: return False
             raise ValueError(f'This anime already belongs to "{existing["name"]}".')
+        if anime_id<0:
+            with self.connection:self.connection.execute('INSERT INTO edition_franchises(group_id,franchise_id,relation_type) VALUES(?,?,?)',(-anime_id,franchise_id,relation_type or ''))
+            return True
         order=self.connection.execute("SELECT COALESCE(MAX(sort_order),-1)+1 FROM franchise_items WHERE franchise_id=?",(franchise_id,)).fetchone()[0]
         self.connection.execute("INSERT INTO franchise_items(franchise_id,anime_id,sort_order,relation_type) VALUES(?,?,?,?)",(franchise_id,anime_id,order,relation_type or ""))
         self.connection.execute("UPDATE franchises SET updated_at=CURRENT_TIMESTAMP WHERE id=?",(franchise_id,)); self.connection.commit(); return True
 
     def remove_from_franchise(self,franchise_id,anime_id):
+        anime_id=self.editions.logical_id(anime_id)
+        if anime_id<0:
+            with self.connection:cursor=self.connection.execute('DELETE FROM edition_franchises WHERE group_id=? AND franchise_id=?',(-anime_id,franchise_id))
+            return bool(cursor.rowcount)
         cursor=self.connection.execute("DELETE FROM franchise_items WHERE franchise_id=? AND anime_id=?",(franchise_id,anime_id)); self._normalize_franchise_order(franchise_id); self.connection.commit(); return bool(cursor.rowcount)
 
     def move_franchise_item(self,franchise_id,anime_id,direction):
-        rows=self.connection.execute("SELECT anime_id FROM franchise_items WHERE franchise_id=? ORDER BY sort_order,anime_id",(franchise_id,)).fetchall(); ids=[r[0] for r in rows]
+        anime_id=self.editions.logical_id(anime_id)
+        ids=[r['id'] for r in self.franchise_anime(franchise_id)]
         if anime_id not in ids: return False
         old=ids.index(anime_id); new=old+(-1 if direction<0 else 1)
         if not 0<=new<len(ids): return False
         ids[old],ids[new]=ids[new],ids[old]
-        for order,item_id in enumerate(ids): self.connection.execute("UPDATE franchise_items SET sort_order=? WHERE franchise_id=? AND anime_id=?",(order,franchise_id,item_id))
+        for order,item_id in enumerate(ids):
+            if item_id<0:self.connection.execute('UPDATE edition_franchises SET sort_order=? WHERE franchise_id=? AND group_id=?',(order,franchise_id,-item_id))
+            else:self.connection.execute("UPDATE franchise_items SET sort_order=? WHERE franchise_id=? AND anime_id=?",(order,franchise_id,item_id))
         self.connection.commit(); return True
 
     def _normalize_franchise_order(self,franchise_id):
@@ -778,6 +845,12 @@ class Database:
         for order,row in enumerate(rows): self.connection.execute("UPDATE franchise_items SET sort_order=? WHERE franchise_id=? AND anime_id=?",(order,franchise_id,row[0]))
 
     def franchise_anime(self,franchise_id):
+        if self.editions.snapshot()['groups']:
+            rows=[]
+            for row in self.logical_anime_list():
+                member=self.anime_franchise(row['id'])
+                if member and member['id']==franchise_id:rows.append({**dict(row),'sort_order':member['sort_order'],'relation_type':member['relation_type']})
+            return sorted(rows,key=lambda r:(r['sort_order'],r['title'].casefold()))
         return self.connection.execute("""SELECT a.*,fi.sort_order,fi.relation_type,
           COUNT(m.id) media_count,SUM(CASE WHEN m.kind='episode' THEN 1 ELSE 0 END) episode_count,
           SUM(CASE WHEN m.kind='episode' AND m.watched=1 THEN 1 ELSE 0 END) watched_count,
@@ -786,10 +859,19 @@ class Database:
           WHERE fi.franchise_id=? AND a.active=1 GROUP BY a.id ORDER BY fi.sort_order,a.title COLLATE NOCASE""",(franchise_id,)).fetchall()
 
     def media(self, anime_id):
+        if anime_id<0:return self.editions.playback_rows(anime_id)
         return self.connection.execute("""SELECT * FROM media WHERE anime_id=? AND kind<>'ignore' ORDER BY
           COALESCE(season,999), COALESCE(episode,999), path COLLATE NOCASE""", (anime_id,)).fetchall()
 
     def set_metadata(self, anime_id, anilist_id, metadata):
+        group=self.editions.group(anime_id)
+        if group:
+            state={**group['state'],'anilist_id':anilist_id,'metadata_json':json.dumps(metadata)}
+            ids=[r['id'] for r in self.editions.members(anime_id,True)]
+            with self.connection:
+                self.connection.execute('UPDATE edition_groups SET state_json=? WHERE id=?',(json.dumps(state),group['id']))
+                self.connection.executemany('UPDATE anime SET anilist_id=?,metadata_json=? WHERE id=?',[(anilist_id,json.dumps(metadata),i) for i in ids])
+            return
         self.connection.execute("UPDATE anime SET anilist_id=?, metadata_json=? WHERE id=?",
                                 (anilist_id, json.dumps(metadata), anime_id))
         self.connection.commit()
@@ -798,13 +880,14 @@ class Database:
         """Attach remote list hints to matched metadata without changing local watch state."""
         by_id={int(entry["media"]["id"]):entry for entry in entries if entry.get("media") and entry["media"].get("id")}
         changed=0
-        for row in self.connection.execute("SELECT id,anilist_id,metadata_json FROM anime WHERE anilist_id IS NOT NULL").fetchall():
+        for row in self.logical_anime_list():
+            if not row['anilist_id']:continue
             entry=by_id.get(int(row["anilist_id"]))
             if not entry: continue
             metadata=json.loads(row["metadata_json"] or "{}")
             metadata["anilist_user_status"]=entry.get("status")
             metadata["anilist_user_progress"]=entry.get("progress") or 0
-            self.connection.execute("UPDATE anime SET metadata_json=? WHERE id=?",(json.dumps(metadata),row["id"]))
+            self.set_metadata(row['id'],row['anilist_id'],metadata)
             changed+=1
         self.connection.commit()
         return changed
@@ -815,10 +898,10 @@ class Database:
         metadata=json.loads(row["metadata_json"] or "{}")
         metadata["anilist_user_progress"]=max(0,int(progress or 0))
         if status: metadata["anilist_user_status"]=status
-        self.connection.execute("UPDATE anime SET metadata_json=? WHERE id=?",(json.dumps(metadata),anime_id))
-        self.connection.commit()
+        self.set_metadata(anime_id,row['anilist_id'],metadata)
 
     def anime_progress(self, anime_id):
+        if self.editions.group(anime_id):return self.editions.progress(anime_id)
         row=self.connection.execute("""SELECT COUNT(*) total,
           SUM(CASE WHEN watched=1 THEN 1 ELSE 0 END) watched
           FROM media WHERE anime_id=? AND kind='episode'""",(anime_id,)).fetchone()
@@ -833,6 +916,8 @@ class Database:
         row = self.connection.execute("SELECT anime_id, episode, kind FROM media WHERE id=?", (media_id,)).fetchone()
         if not row or row["kind"] != "episode":
             return
+        if self.editions.group(row['anime_id']):
+            self.editions.mark(media_id,watched);self._refresh_last_watched(row['anime_id']);self.connection.commit();return
         now = datetime.now(timezone.utc).isoformat() if watched else None
         self.connection.execute("UPDATE media SET watched=?, watched_at=?, resume_position_ms=CASE WHEN ? THEN 0 ELSE resume_position_ms END WHERE id=?", (int(watched), now, int(watched), media_id))
         self._refresh_last_watched(row["anime_id"])
@@ -843,6 +928,7 @@ class Database:
         row = self.connection.execute("SELECT anime_id, season, episode, kind FROM media WHERE id=?", (media_id,)).fetchone()
         if not row or row["kind"] != "episode" or row["episode"] is None:
             return 0
+        if self.editions.group(row['anime_id']):return self.editions.mark(media_id,True,through=True)
         now = datetime.now(timezone.utc).isoformat()
         cursor = self.connection.execute("""UPDATE media SET watched=1, watched_at=?, resume_position_ms=0
           WHERE anime_id=? AND kind='episode' AND (
@@ -854,6 +940,7 @@ class Database:
         return cursor.rowcount
 
     def set_all_watched(self, anime_id, watched):
+        if self.editions.group(anime_id):self.editions.mark_all(anime_id,watched);return
         now = datetime.now(timezone.utc).isoformat() if watched else None
         self.connection.execute("UPDATE media SET watched=?, watched_at=?, resume_position_ms=CASE WHEN ? THEN 0 ELSE resume_position_ms END WHERE anime_id=? AND kind='episode'",
                                 (int(watched), now, int(watched), anime_id))
@@ -868,15 +955,18 @@ class Database:
                                 (latest["episode"] if latest else None, latest["watched_at"] if latest else None, anime_id))
 
     def set_favorite(self, anime_id, favorite):
+        if self.editions.group(anime_id):self.editions.set_shared(anime_id,favorite=int(bool(favorite)));return
         self.connection.execute("UPDATE anime SET favorite=? WHERE id=?", (int(favorite), anime_id))
         self.connection.commit()
 
-    def next_unwatched(self, anime_id):
+    def next_unwatched(self, anime_id, edition_id=None):
+        if self.editions.group(anime_id):return self.editions.next_episode(anime_id,edition_id)
         return self.connection.execute("""SELECT * FROM media WHERE anime_id=? AND kind='episode' AND present=1 AND watched=0
           ORDER BY COALESCE(season,999), COALESCE(episode,999), path COLLATE NOCASE LIMIT 1""", (anime_id,)).fetchone()
 
     def media_by_id(self, media_id):
-        return self.connection.execute("SELECT * FROM media WHERE id=?",(media_id,)).fetchone()
+        row=self.connection.execute("SELECT * FROM media WHERE id=?",(media_id,)).fetchone()
+        return self.editions.decorate_media(row) if getattr(self,'_editions_ready',None) is not False else row
 
     def set_resume_position(self, media_id, position_ms):
         self.connection.execute("UPDATE media SET resume_position_ms=? WHERE id=?",
@@ -884,6 +974,8 @@ class Database:
         self.connection.commit()
 
     def adjacent_episode(self, anime_id, media_id, offset):
+        if self.editions.group(anime_id):
+            return self.editions.adjacent(anime_id,media_id,offset)
         rows=self.connection.execute("""SELECT * FROM media WHERE anime_id=? AND kind='episode' AND present=1
           ORDER BY COALESCE(season,999),COALESCE(episode,999),path COLLATE NOCASE""",(anime_id,)).fetchall()
         ids=[row["id"] for row in rows]
@@ -892,6 +984,8 @@ class Database:
         return rows[target] if 0<=target<len(rows) else None
 
     def continue_watching(self):
+        if self.editions.snapshot()['groups']:
+            return sorted((r for r in self.logical_anime_list() if 0<(r['watched_count'] or 0)<(r['episode_count'] or 0)),key=lambda r:r.get('last_watched_at') or '',reverse=True)
         return self.connection.execute("""SELECT a.*,
           COUNT(m.id) episode_count,
           SUM(CASE WHEN m.watched=1 THEN 1 ELSE 0 END) watched_count
@@ -900,6 +994,8 @@ class Database:
           ORDER BY a.last_watched_at DESC""").fetchall()
 
     def recently_watched(self, limit=12):
+        if self.editions.snapshot()['groups']:
+            return sorted((r for r in self.logical_anime_list() if r.get('last_watched_at')),key=lambda r:r['last_watched_at'],reverse=True)[:limit]
         return self.connection.execute("""SELECT a.*,
           SUM(CASE WHEN m.kind='episode' THEN 1 ELSE 0 END) episode_count,
           SUM(CASE WHEN m.kind='episode' AND m.watched=1 THEN 1 ELSE 0 END) watched_count

@@ -77,9 +77,19 @@ def independent_file(path,root):
 
 def enqueue_existing(db,identifiers=None):
     added=0
+    if identifiers is not None:
+        identifiers=set(identifiers)
+        identifiers.update(db.editions.chosen(aid) for aid in list(identifiers) if db.editions.group(aid))
     for row in db.anime_list():
         if identifiers is not None and row['id'] not in identifiers:continue
         if db.anime_scope(row,fresh=False)!='normal':continue
+        group=db.editions.group(row['id'])
+        if group:
+            owner=db.editions.chosen(-group['id'])
+            if row['id']!=owner:
+                db.connection.execute("UPDATE metadata_jobs SET state='completed',outcome='shared_edition_metadata',revision=revision+1,owner=NULL,lease_until=0 WHERE target=? AND operation IN ('identify','media','artwork') AND media_id IS NULL AND outcome<>'shared_edition_metadata'",('anime:'+str(row['id']),))
+                continue
+            row={**dict(row),**dict(db.anime(row['id']))}
         files=[r for r in db.media(row['id']) if r['present']]
         if not files:continue
         saved=state.source_state(db,row['id']);item=state.safe_json(row['metadata_json'])
