@@ -298,3 +298,21 @@ def test_repair_reserves_writer_before_fresh_validation_and_backup(tmp_path,monk
     backup=apply(db,plan,[aid]);assert blocked and backup.is_file() and not db.anime(aid)['active']
     assert not db.connection.in_transaction
     db.connection.close()
+
+
+@pytest.mark.parametrize('move',['owner','extras','bundle'])
+def test_approved_extras_follow_stable_ids_after_renames(tmp_path,move):
+    db=Database(tmp_path/'vault.db');root=tmp_path/'Anime';bundle=root/'Example Complete Series'
+    folder=files(bundle/'Example S1','S01E01.mkv');extras=files(bundle/'Example Extras','Example NCOP.mkv')
+    owner=add(db,folder,'Example',100);source=add(db,extras,'Example Extras')
+    apply(db,preview(db),[source]);mid=next(m['id'] for m in db.media(owner) if m['kind']=='bonus');db.set_resume_position(mid,1234)
+    before={m['id'] for m in db.connection.execute('SELECT id FROM media')}
+    if move=='owner':folder.rename(bundle/'Example Season 1')
+    elif move=='extras':extras.rename(bundle/'Example Bonus Features')
+    else:bundle.rename(root/'Renamed Complete Collection')
+    scan(root,db,match_online=False)
+    assert db.last_scan_completed and db.media_by_id(mid)['anime_id']==owner
+    assert db.media_by_id(mid)['present'] and db.media_by_id(mid)['resume_position_ms']==1234
+    assert before=={m['id'] for m in db.connection.execute('SELECT id FROM media')}
+    assert not db.anime(source)['active'] and len(db.anime_list())==1
+    db.connection.close()

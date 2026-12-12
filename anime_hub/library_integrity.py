@@ -177,6 +177,10 @@ def _apply_locked(db,plan,source_ids,owner_choices):
             aid=e['source_id']
             if e['action']=='attach_extras' or aid in owner_choices:
                 owner=owner_choices.get(aid,e.get('owner_id'))
+                from .scan_state import file_identity
+                for identifier in (aid,owner):
+                    row=db.anime(identifier)
+                    db.connection.execute('UPDATE anime SET source_identity=? WHERE id=?',(file_identity(Path(row['root_path'])),identifier))
                 db.connection.execute('INSERT OR REPLACE INTO library_extra_owners(source_id,owner_id,role) VALUES(?,?,?)',(aid,owner,'artwork' if e['action']=='retire_nonmedia' else 'bonus'))
                 # Manual file roles are authoritative; regular overrides require review.
                 if db.connection.execute("SELECT 1 FROM media m JOIN overrides o ON o.path=m.path WHERE m.anime_id=? AND o.kind='episode'",(aid,)).fetchone():raise ValueError('A manual episode classification protects these files.')
@@ -189,4 +193,4 @@ def _apply_locked(db,plan,source_ids,owner_choices):
 
 
 def extra_sources(db):
-    return [dict(r) for r in db.connection.execute('SELECT e.*,s.root_path source_path,o.root_path owner_path FROM library_extra_owners e JOIN anime s ON s.id=e.source_id JOIN anime o ON o.id=e.owner_id')]
+    return [dict(r) for r in db.connection.execute('SELECT e.*,s.root_path source_path,s.source_identity,o.root_path owner_path FROM library_extra_owners e JOIN anime s ON s.id=e.source_id JOIN anime o ON o.id=e.owner_id')]

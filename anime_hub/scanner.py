@@ -114,6 +114,15 @@ def _scan(root: Path, db, progress=lambda *_: None, diagnostics_path: Path | Non
     from .library_integrity import extra_sources,bonus_video
     from .reconciliation import within
     ownership=[r for r in extra_sources(db) if within(r['owner_path'],root) or within(r['source_path'],root)]
+    # The approved source is a stable local record, not a permanent path. A
+    # unique directory identity in this complete snapshot proves a relocation.
+    directories={}
+    for path,identity in before.items():
+        if len(identity)==2:directories.setdefault(f'{identity[0]}:{identity[1]}',[]).append(path)
+    for association in ownership:
+        if Path(association['source_path']).exists():continue
+        matches=directories.get(association['source_identity'],[])
+        if len(matches)==1:association['source_path']=matches[0];association['relocated']=True
     if any(db.anime_scope(r['source_id'])!=db.anime_scope(r['owner_id']) for r in ownership):
         raise OSError('Approved extras ownership changed privacy scope; review before scanning.')
     attached_paths={str(Path(r['source_path'])) for r in ownership}
@@ -131,6 +140,9 @@ def _scan(root: Path, db, progress=lambda *_: None, diagnostics_path: Path | Non
         if row['anilist_id']:
             source_candidates[db.anime_scope(row,fresh=False)][row['anilist_id']]={**state.safe_json(row['metadata_json']),'id':row['anilist_id']}
     db.start_scan(root)
+    for association in ownership:
+        if association.get('relocated'):
+            db.connection.execute('UPDATE anime SET root_path=?,source_folder_name=? WHERE id=?',(association['source_path'],Path(association['source_path']).name,association['source_id']))
     touched=[]
     pending_states=[]
     extra_snapshots={}
@@ -149,9 +161,15 @@ def _scan(root: Path, db, progress=lambda *_: None, diagnostics_path: Path | Non
             parsed_title=parse_title(parent.name,tuple(p.name for p in parent.parents if p!=root))
         media_files = [p for p in release.rglob("*") if p.is_file() and
                        p.suffix.lower() in VIDEO_EXTS | AUDIO_EXTS | IMAGE_EXTS]
+        from .parser import release_alias
+        alias=release_alias(media_files,release)
+        if alias and alias.casefold()!=parsed_title.title.casefold() and not parsed_title.alternate_title:
+            parsed_title.alternate_title=alias
+        anime_id = state.source_id(db,release,parsed_title,media_files,category,original_sources)
+        touched.append(anime_id)
         owned_extras=[]
         for association in ownership:
-            if str(release)!=str(Path(association['owner_path'])):continue
+            if anime_id!=association['owner_id']:continue
             extra=Path(association['source_path'])
             # Include approved siblings only when readable. Inventory failure
             # aborts atomically rather than clearing their media presence.
@@ -161,12 +179,6 @@ def _scan(root: Path, db, progress=lambda *_: None, diagnostics_path: Path | Non
                 raise ScanChanged('Approved extras now contain unreviewed story media; review ownership.')
             extra_snapshots[str(extra)]=extra_snapshot
             owned_extras.extend(Path(p) for p in extra_snapshot if Path(p).is_file() and Path(p).suffix.lower() in VIDEO_EXTS|AUDIO_EXTS|IMAGE_EXTS)
-        from .parser import release_alias
-        alias=release_alias(media_files,release)
-        if alias and alias.casefold()!=parsed_title.title.casefold() and not parsed_title.alternate_title:
-            parsed_title.alternate_title=alias
-        anime_id = state.source_id(db,release,parsed_title,media_files,category,original_sources)
-        touched.append(anime_id)
         episode_count = extras_count = 0
         classification_notes = []
         parsed_media=[classify_file(file,0 if category.casefold()=="movies" else parsed_title.season, release_root=release) for file in media_files]
