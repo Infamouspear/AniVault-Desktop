@@ -91,7 +91,7 @@ def test_season_part_search_refines_crowded_first_page_with_bounded_requests():
 
 def test_explicit_sequel_name_is_used_when_numbered_query_misses_catalog_title():
     searches=[];first=candidate(10,'Franchise Final Season')
-    first['relations']={'edges':[{'relationType':'SEQUEL','node':{'id':11,'type':'ANIME','format':'TV','title':{'english':'Franchise Final Season Part 2'}}}]}
+    first['relations']={'edges':[{'relationType':'SEQUEL','node':{'id':11,'type':'ANIME','format':'TV','isAdult':False,'title':{'english':'Franchise Final Season Part 2'}}}]}
     class Scheduler:
         def request(self,query,variables,**kwargs):
             searches.append(variables['search']);items=[first]
@@ -99,6 +99,17 @@ def test_explicit_sequel_name_is_used_when_numbered_query_misses_catalog_title()
             return SimpleNamespace(payload={'data':{'Page':{'media':items}}},status=200,requests=1,cached=False,retries=0,rate_limited=False)
     report=AniListClient(scheduler=Scheduler()).lookup('Franchise',4,local_episode_count=12,detected_format='SERIES',detected_part=2)
     assert report.selected['id']==11 and searches==['Franchise','Franchise Final Season Part 2']
+
+
+def test_related_lookup_does_not_search_other_privacy_scopes():
+    searches=[];first=candidate(10,'Franchise Final Season')
+    first['relations']={'edges':[{'relationType':'SEQUEL','node':{'id':11,'type':'ANIME','format':'TV','isAdult':True,'title':{'english':'Private sequel Part 2'}}}]}
+    class Scheduler:
+        def request(self,query,variables,**kwargs):
+            searches.append(variables['search'])
+            return SimpleNamespace(payload={'data':{'Page':{'media':[first]}}},status=200,requests=0,cached=True,retries=0,rate_limited=False)
+    report=AniListClient(scheduler=Scheduler()).lookup('Franchise',4,detected_format='SERIES',detected_part=2)
+    assert not report.selected and not any('Private sequel' in v for v in searches)
 
 
 def test_pack_does_not_borrow_a_single_specials_metadata():

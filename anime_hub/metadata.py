@@ -108,8 +108,8 @@ def search_variants(title: str, alternate_titles: tuple[str, ...] = (), *, seaso
         add(PICTURE_DRAMA.sub('Picture Drama',title))
         first=re.split(r'\s+[-–—:]\s+',title)[0]
         if first!=title:
-            season=re.search(r'\bR\d+\b|\bSeason\s+\d+\b',title,re.I)
-            add(first+(' '+season.group() if season else '')+' Picture Drama')
+            season_marker=re.search(r'\bR\d+\b|\bSeason\s+\d+\b',title,re.I)
+            add(first+(' '+season_marker.group() if season_marker else '')+' Picture Drama')
     for alternate in alternate_titles:
         add(alternate)
     descriptor_free = re.sub(r"(?:\s*[-–—:]?\s*)\b(?:complete(?:\s+(?:series|collection|edition))?|batch)\b\s*$",
@@ -355,6 +355,7 @@ class AniListClient:
                         for edge in (parent.get('relations') or {}).get('edges',[]):
                             node=edge.get('node') or {};names=node.get('title') or {}
                             if edge.get('relationType')!='SEQUEL' or node.get('type','ANIME')!='ANIME':continue
+                            if type(node.get('isAdult')) is not bool or node['isAdult']!=(self.scope=='restricted'):continue
                             if detected_part and not any(re.search(r'\b(?:part|cour)\s*'+str(detected_part)+r'\b',str(v),re.I) for v in names.values()):continue
                             name=names.get('english') or names.get('romaji')
                             if name and name not in variants and name not in related:related.append(name)
