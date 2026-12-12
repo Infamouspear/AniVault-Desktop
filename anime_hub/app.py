@@ -1075,8 +1075,8 @@ class Window(MetadataQueueMixin,ScannerReviewMixin,AiringUpdatesMixin,HubMixin,L
             self.db.set_setting("restricted_unlocked","1");self.restricted_label.show();self.restricted_button.show();self.show_restricted_home()
 
     def lock_restricted(self):
-        dialog=getattr(self,'_scanner_review_dialog',None)
-        if dialog is not None and isValid(dialog) and dialog.scope=='restricted':dialog.close()
+        for dialog in self.findChildren(QDialog):
+            if isValid(dialog) and getattr(dialog,'scope',None)=='restricted':dialog.close()
         self.lan_server.auth.lock_archive()
         if self.player_page is not None and self.current_anime_id is not None and self.db.anime_scope(self.current_anime_id)=='restricted':
             self._stop_integrated_player(save_resume=True,reason='Restricted lock')

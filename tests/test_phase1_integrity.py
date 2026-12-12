@@ -316,3 +316,18 @@ def test_approved_extras_follow_stable_ids_after_renames(tmp_path,move):
     assert before=={m['id'] for m in db.connection.execute('SELECT id FROM media')}
     assert not db.anime(source)['active'] and len(db.anime_list())==1
     db.connection.close()
+
+
+def test_archive_lock_closes_private_repair_preview(tmp_path,monkeypatch):
+    from anime_hub import app
+    from anime_hub.library_integrity_ui import LibraryRepair
+    monkeypatch.setattr(app,'APP_DIR',tmp_path/'Profile');w=app.Window()
+    try:
+        aid=add(w.db,files(tmp_path/'Private artwork','art.jpg'),'Private title')
+        w.db.set_metadata(aid,900,{'id':900,'isAdult':True,'type':'ANIME','title':{'english':'Private title'}})
+        w.db.set_setting('restricted_unlocked','1')
+        monkeypatch.setattr(w,'_submit_discover_job',lambda key,work,done,failed,**kwargs:done(work()))
+        dialog=LibraryRepair(w,'restricted');dialog.show();assert dialog.isVisible()
+        w.lock_restricted();assert not dialog.isVisible()
+        assert w.db.setting('restricted_unlocked')=='0'
+    finally:w.close()
