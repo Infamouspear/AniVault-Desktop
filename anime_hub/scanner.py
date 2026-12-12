@@ -111,6 +111,13 @@ def _scan(root: Path, db, progress=lambda *_: None, diagnostics_path: Path | Non
     from .reconciliation import inventory
     before=inventory(root,should_cancel)
     roots = [SeriesRoot('Other',Path(release))] if release is not None else list(discover_series_roots(root, child_log))
+    from .library_integrity import extra_sources,bonus_video
+    from .reconciliation import within
+    ownership=[r for r in extra_sources(db) if within(r['owner_path'],root) or within(r['source_path'],root)]
+    if any(db.anime_scope(r['source_id'])!=db.anime_scope(r['owner_id']) for r in ownership):
+        raise OSError('Approved extras ownership changed privacy scope; review before scanning.')
+    attached_paths={str(Path(r['source_path'])) for r in ownership}
+    roots=[r for r in roots if str(r.path) not in attached_paths]
     diagnostics = [f"AniVault scanner diagnostics — {datetime.now(timezone.utc).isoformat()}",
                    f"Library root: {root}", ""]
     if not root.is_dir():
@@ -119,9 +126,14 @@ def _scan(root: Path, db, progress=lambda *_: None, diagnostics_path: Path | Non
     from . import scan_state as state
     state.backup(db,'before-scan')
     original_sources=state.source_snapshot(db)
+    source_candidates={'normal':{},'restricted':{}}
+    for row in original_sources['rows']:
+        if row['anilist_id']:
+            source_candidates[db.anime_scope(row,fresh=False)][row['anilist_id']]={**state.safe_json(row['metadata_json']),'id':row['anilist_id']}
     db.start_scan(root)
     touched=[]
     pending_states=[]
+    extra_snapshots={}
     for index, series in enumerate(roots, 1):
         if should_cancel():
             db.connection.rollback()
@@ -137,6 +149,18 @@ def _scan(root: Path, db, progress=lambda *_: None, diagnostics_path: Path | Non
             parsed_title=parse_title(parent.name,tuple(p.name for p in parent.parents if p!=root))
         media_files = [p for p in release.rglob("*") if p.is_file() and
                        p.suffix.lower() in VIDEO_EXTS | AUDIO_EXTS | IMAGE_EXTS]
+        owned_extras=[]
+        for association in ownership:
+            if str(release)!=str(Path(association['owner_path'])):continue
+            extra=Path(association['source_path'])
+            # Include approved siblings only when readable. Inventory failure
+            # aborts atomically rather than clearing their media presence.
+            extra_snapshot=inventory(extra,should_cancel)
+            if any(Path(p).suffix.lower() in VIDEO_EXTS and (association['role']=='artwork' or not bonus_video(p)) for p in extra_snapshot):
+                from .reconciliation import ScanChanged
+                raise ScanChanged('Approved extras now contain unreviewed story media; review ownership.')
+            extra_snapshots[str(extra)]=extra_snapshot
+            owned_extras.extend(Path(p) for p in extra_snapshot if Path(p).is_file() and Path(p).suffix.lower() in VIDEO_EXTS|AUDIO_EXTS|IMAGE_EXTS)
         from .parser import release_alias
         alias=release_alias(media_files,release)
         if alias and alias.casefold()!=parsed_title.title.casefold() and not parsed_title.alternate_title:
@@ -146,7 +170,13 @@ def _scan(root: Path, db, progress=lambda *_: None, diagnostics_path: Path | Non
         episode_count = extras_count = 0
         classification_notes = []
         parsed_media=[classify_file(file,0 if category.casefold()=="movies" else parsed_title.season, release_root=release) for file in media_files]
-        videos=[item for item in parsed_media if item.path.suffix.lower() in VIDEO_EXTS]
+        seen={str(p.path) for p in parsed_media}
+        from .parser import ParsedFile
+        for file in owned_extras:
+            if str(file) in seen:continue
+            kind='artwork' if file.suffix.lower() in IMAGE_EXTS else 'audio' if file.suffix.lower() in AUDIO_EXTS else 'bonus'
+            parsed_media.append(ParsedFile(file,kind,reason='Approved local extras ownership'))
+        videos=[item for item in parsed_media if item.path.suffix.lower() in VIDEO_EXTS and item.path in media_files]
         direct_ova = any(item.path.parent == release and item.kind == "special"
                          and re.search(r"\b(?:OVA|OAD)\b", item.path.stem, re.I) for item in videos)
         if parsed_title.format_hint is None and BUNDLE_MARKER.search(release.name) and direct_ova:
@@ -196,6 +226,11 @@ def _scan(root: Path, db, progress=lambda *_: None, diagnostics_path: Path | Non
         assign_labels(parsed_media,parsed_title.format_hint=='PICTURE_DRAMA')
         for parsed_file in parsed_media:
             file=parsed_file.path
+            if file.suffix.lower() not in VIDEO_EXTS:
+                old=db.connection.execute('SELECT anime_id FROM media WHERE path=?',(str(file),)).fetchone()
+                if old and old['anime_id']!=anime_id and db.anime(old['anime_id'])['active']:
+                    # Preview/apply is the authority for historical asset ownership.
+                    continue
             db.upsert_media(anime_id, parsed_file)
             if parsed_file.kind == "episode": episode_count += 1
             else: extras_count += 1
@@ -204,6 +239,12 @@ def _scan(root: Path, db, progress=lambda *_: None, diagnostics_path: Path | Non
         # Shared OVA/movie/special folders retain their stable parent record.
         # Distinct file identities are reviewed separately instead of borrowing one show's metadata.
         mixed=bool(parsed_title.format_hint in {'MOVIE','OVA','SPECIAL'} and len(primary)>1)
+        from .parser import filename_title
+        coherent_ova=parsed_title.format_hint=='OVA' and len(primary)>1 and all(filename_title(p.path.stem) for p in primary) and len({filename_title(p.path.stem).casefold() for p in primary})==1
+        if coherent_ova and not db.connection.execute('SELECT 1 FROM scan_file_matches f JOIN media m ON m.id=f.media_id WHERE m.anime_id=? AND (f.locked=1 OR f.anilist_id IS NOT NULL)',(anime_id,)).fetchone():
+            mixed=False
+            db.connection.execute("UPDATE scan_file_matches SET state='Part of parent release' WHERE media_id IN (SELECT id FROM media WHERE anime_id=?) AND locked=0 AND anilist_id IS NULL",(anime_id,))
+            db.connection.execute("UPDATE metadata_jobs SET state='completed',outcome='part_of_parent',revision=revision+1,owner=NULL,lease_until=0 WHERE media_id IN (SELECT f.media_id FROM scan_file_matches f JOIN media m ON m.id=f.media_id WHERE m.anime_id=? AND f.state='Part of parent release') AND operation='identify' AND outcome<>'part_of_parent'",(anime_id,))
         file_matches = [(candidate, parsed_title.format_hint) for candidate in primary] if mixed else []
         if parsed_title.format_hint == 'MOVIE':
             file_matches.extend((item, 'OVA') for item in videos if item.kind == 'ova')
@@ -225,8 +266,12 @@ def _scan(root: Path, db, progress=lambda *_: None, diagnostics_path: Path | Non
             reason='Shared release folder: review individual files.' if mixed else 'No AniList match yet.'
             level='Needs Review' if mixed else 'Unmatched'
             if saved['anilist_id'] and not mixed:
-                from .metadata import evaluate_candidate
-                decision=evaluate_candidate(parsed_title.title,saved_metadata,parsed_title.season if parsed_title.season_explicit else None,parsed_title.year,alternates=(parsed_title.alternate_title,),format_hint=parsed_title.format_hint)
+                from .metadata import evaluate_candidate,candidate_seasons
+                candidates=dict(source_candidates[db.anime_scope(saved,fresh=False)])
+                candidates.update({c['id']:c for c in state.safe_json(previous['report']).get('candidates',[]) if c.get('id')})
+                candidates[saved['anilist_id']]=saved_metadata
+                context=candidate_seasons(list(candidates.values()),parsed_title.title,(parsed_title.alternate_title,))
+                decision=evaluate_candidate(parsed_title.title,saved_metadata,parsed_title.season if parsed_title.season_explicit else None,parsed_title.year,alternates=(parsed_title.alternate_title,),format_hint=parsed_title.format_hint,part=parsed_title.part,season_context=context)
                 level='Existing match' if decision['eligible'] and decision['score']>=.86 else 'Needs Review'
                 reason='Existing link retained; original match provenance is unknown.' if level=='Existing match' else decision['reason']
             pending_states.append((anime_id, level, {'query':parsed_title.title,'reason':reason}, parsed_title))
@@ -240,11 +285,14 @@ def _scan(root: Path, db, progress=lambda *_: None, diagnostics_path: Path | Non
             diagnostics.append("PENDING ANILIST LOOKUP")
             diagnostics.append("")
         progress(index, len(roots), 'Restricted source' if db.anime_scope(saved,fresh=False)=='restricted' else parsed_title.title)
-    if inventory(root,should_cancel)!=before:
+    if inventory(root,should_cancel)!=before or any(inventory(Path(p),should_cancel)!=s for p,s in extra_snapshots.items()):
         from .reconciliation import ScanChanged
         raise ScanChanged('Library changed during scan; retry reconciliation.')
     from .reconciliation import complete
     complete(db,root,touched,before)
+    for association in ownership:
+        if association['owner_id'] in touched:
+            db.connection.execute("UPDATE anime SET active=0,availability='Extras attached' WHERE id=?",(association['source_id'],))
 
     for anime_id, level, details, parsed in pending_states:
         previous=state.source_state(db,anime_id)

@@ -196,17 +196,23 @@ def review_rows(db,scope='normal'):
 
 def audit(db,scope='normal'):
     if scope not in {'normal','restricted'} or (scope=='restricted' and db.setting('restricted_unlocked','0')!='1'):raise ValueError('Unlock the authorized workspace first.')
-    from .metadata import evaluate_candidate
+    from .metadata import evaluate_candidate,candidate_seasons
     backup(db,'before-review')
     count=0
-    for row in db.anime_list():
+    rows=[row for row in db.anime_list() if db.anime_scope(row,fresh=False)==scope]
+    candidates={row['anilist_id']:{**safe_json(row['metadata_json']),'id':row['anilist_id']} for row in rows if row['anilist_id']}
+    for row in rows:
         if db.anime_scope(row,fresh=False)!=scope:continue
         path=Path(row['root_path']);parsed=parse_title(path.name,tuple(p.name for p in path.parents));item=safe_json(row['metadata_json']);saved=source_state(db,row['id'])
         if saved['locked']:continue
         warnings=[]
         if not path.exists():warnings.append('Source is unavailable; records and progress were retained.')
         if row['anilist_id']:
-            decision=evaluate_candidate(parsed.title,item,parsed.season if parsed.season_explicit else None,parsed.year,alternates=tuple(v for v in (parsed.alternate_title,) if v),format_hint=parsed.format_hint)
+            context=dict(candidates)
+            context.update({c['id']:c for c in safe_json(saved['report']).get('candidates',[]) if c.get('id') and c.get('isAdult') is (scope=='restricted')})
+            context[row['anilist_id']]=item
+            seasons=candidate_seasons(list(context.values()),parsed.title,(parsed.alternate_title,))
+            decision=evaluate_candidate(parsed.title,item,parsed.season if parsed.season_explicit else None,parsed.year,alternates=tuple(v for v in (parsed.alternate_title,) if v),format_hint=parsed.format_hint,part=parsed.part,season_context=seasons)
             level='Needs Review' if not decision['eligible'] or decision['score']<.86 else 'Existing match'
             reason=decision['reason'] if level=='Needs Review' else 'Existing link retained; original automatic/manual provenance is unknown.'
         else:level='Unmatched';reason='No AniList identity is assigned.'

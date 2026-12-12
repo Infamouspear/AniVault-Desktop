@@ -1312,7 +1312,7 @@ class Window(MetadataQueueMixin,ScannerReviewMixin,AiringUpdatesMixin,HubMixin,L
 
     def anime_collection_menu(self,widget,pos,anime_id,current_collection=None,current_franchise=None,scope="normal"):
         anime=self.db.anime(anime_id)
-        if not anime: return
+        if not anime or self.db.anime_scope(anime)!=scope or not self._organization_allowed(scope): return
         menu=QMenu(self); next_episode=self.db.next_unwatched(anime_id)
         if next_episode:
             episode=display_episode(next_episode) if next_episode["episode"] is not None else "Next"
@@ -1335,6 +1335,14 @@ class Window(MetadataQueueMixin,ScannerReviewMixin,AiringUpdatesMixin,HubMixin,L
         if current_collection is not None:
             menu.addSeparator(); remove=menu.addAction("Remove from Collection")
             remove.triggered.connect(lambda:self.remove_anime_from_collection(current_collection,anime_id))
+        if scope=='normal':
+            group_menu=menu.addMenu('Add to Franchise')
+            existing=self.db.anime_franchise(anime_id)
+            for group in self.db.franchises():
+                if any(self.db.anime_scope(member)!='normal' for member in self.db.franchise_anime(group['id'])):continue
+                action=group_menu.addAction(group['name']);action.setEnabled(existing is None)
+                action.triggered.connect(lambda _,fid=group['id']:self.add_anime_to_franchise(fid,anime_id))
+            group_menu.addSeparator();new_group=group_menu.addAction('+ New Franchise');new_group.setEnabled(existing is None);new_group.triggered.connect(lambda:self.create_franchise(anime_id))
         if current_franchise is not None:
             menu.addSeparator(); up=menu.addAction("Move Up"); up.triggered.connect(lambda:self.move_franchise_anime(current_franchise,anime_id,-1))
             down=menu.addAction("Move Down"); down.triggered.connect(lambda:self.move_franchise_anime(current_franchise,anime_id,1))
@@ -1490,6 +1498,7 @@ class Window(MetadataQueueMixin,ScannerReviewMixin,AiringUpdatesMixin,HubMixin,L
         return self._show_organized_status(status,scope)
 
     def create_franchise(self,anime_id=None):
+        if anime_id and self.db.anime_scope(anime_id)!='normal':return
         name,ok=AniVaultDialog.prompt(self,"New Franchise","Franchise name:")
         if not ok: return
         description,ok=AniVaultDialog.prompt(self,"New Franchise","Optional description:","",True)
@@ -1502,6 +1511,7 @@ class Window(MetadataQueueMixin,ScannerReviewMixin,AiringUpdatesMixin,HubMixin,L
         self.show_franchise_detail(franchise_id)
 
     def add_anime_to_franchise(self,franchise_id,anime_id,relation_type=""):
+        if self.db.anime_scope(anime_id)!='normal' or any(self.db.anime_scope(member)!='normal' for member in self.db.franchise_anime(franchise_id)):return
         try: added=self.db.add_to_franchise(franchise_id,anime_id,relation_type)
         except ValueError as exc: AniVaultDialog.alert(self,"Franchise",str(exc)); return
         _append_playback_log(f"Anime added to franchise franchise_id={franchise_id} anime_local_id={anime_id} result={'success' if added else 'already included'}")

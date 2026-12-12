@@ -117,6 +117,8 @@ class Database:
         self.connection.executescript("CREATE INDEX IF NOT EXISTS manual_status_list ON manual_status(scope,status,updated_at DESC); CREATE INDEX IF NOT EXISTS collection_entries_added ON collection_entries(collection_id,added_at DESC);")
         from .editions import migrate as migrate_editions
         migrate_editions(self)
+        from .library_integrity import migrate as migrate_integrity
+        migrate_integrity(self)
         self._editions_ready=True
 
     @property
@@ -764,7 +766,9 @@ class Database:
         rows=self.connection.execute("SELECT * FROM collection_entries WHERE collection_id=? ORDER BY added_at DESC",(collection_id,)).fetchall();result=[]
         for row in rows:
             key=row["entity_key"];local=None
-            if key.startswith("anilist:"):local=self.connection.execute("SELECT * FROM anime WHERE anilist_id=?",(int(key.split(':',1)[1]),)).fetchone()
+            if key.startswith("anilist:"):
+                candidates=self.connection.execute("SELECT * FROM anime WHERE anilist_id=? AND active=1",(int(key.split(':',1)[1]),)).fetchall()
+                local=candidates[0] if len(candidates)==1 else None
             elif key.startswith("local:"):local=self.anime(int(key.split(':',1)[1]))
             result.append({"entity_key":key,"metadata_json":row["metadata_json"],"added_at":row["added_at"],"local":local})
         return result

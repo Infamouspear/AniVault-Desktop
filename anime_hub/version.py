@@ -1,4 +1,4 @@
 """Release identity; RC remains explicit until Windows acceptance passes."""
-APP_VERSION = '1.9.8'
-WINDOWS_VERSION = (1, 9, 8, 0)
+APP_VERSION = '1.9.9'
+WINDOWS_VERSION = (1, 9, 9, 0)
 APP_USER_MODEL_ID = 'AniVault.Desktop.0.7'  # Retain existing taskbar identity.

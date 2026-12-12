@@ -1,15 +1,28 @@
 """Read-only franchise presentations built exclusively from explicit anime links."""
 import json,re,time,heapq
-from dataclasses import dataclass
+from dataclasses import dataclass,field
 from pathlib import Path
 from PySide6.QtCore import Qt,QTimer
 from PySide6.QtWidgets import QWidget,QVBoxLayout,QHBoxLayout,QLabel,QPushButton,QScrollArea
 from shiboken6 import isValid
 from .organization import display_title
 
-LINKS={'PREQUEL','SEQUEL','SIDE_STORY','SPIN_OFF','PARENT'}
+LINKS={'PREQUEL','SEQUEL','SIDE_STORY','SPIN_OFF','PARENT','ALTERNATIVE','OTHER','SUMMARY'}
+
+def relation_allowed(kind,source,target):
+    if kind not in LINKS:return False
+    if kind in {'ALTERNATIVE','SUMMARY'}:
+        # Film retellings belong beside their TV source; do not infer a shared
+        # franchise between two unrelated/reimagined TV series from this edge.
+        return 'MOVIE' in {source.get('format'),target.get('format')}
+    if kind=='OTHER':
+        from .library_integrity import family_title
+        a=display_title(source);b=display_title(target)
+        return family_title(a)==family_title(b) and a.casefold()!=b.casefold() and bool(re.search(r'(?i)\b(?:[2-9]|season\s*\d+|part\s*\d+|II|III)\b',a+' '+b))
+    return True
 
 def metadata(row):
+    if '_franchise_item' in row.keys():return row['_franchise_item']
     try:
         value=json.loads(row['metadata_json'] or '{}');return value if isinstance(value,dict) else {}
     except (ValueError,TypeError):return {}
@@ -20,10 +33,11 @@ class LibraryFranchise:
     rows:list
     edges:list
     scope:str='normal'
+    provenance:dict=field(default_factory=dict)
     @property
     def local_ids(self):return tuple(row['id'] for row in self.rows)
 
-def build_franchises(rows,relations=None,scope='normal'):
+def _catalog_franchises(rows,relations=None,scope='normal'):
     """No title similarity, manual group or cross-media edge can join records."""
     relations=relations or {};by_id={};parent={};edges=[];raw=[]
     for row in rows:
@@ -45,16 +59,17 @@ def build_franchises(rows,relations=None,scope='normal'):
     def root(identifier):
         while parent[identifier]!=identifier:parent[identifier]=parent[parent[identifier]];identifier=parent[identifier]
         return identifier
+    source_items={identifier:metadata(members[0]) for identifier,members in by_id.items()}
     # Known normal intermediate entries may connect two owned seasons even when
     # the intermediate season is not local. No guessed title links or crawling.
-    allowed_remote={int(node['id']) for _,relation,node in raw if relation in LINKS and isinstance(node.get('id'),int) and node.get('type')=='ANIME' and node.get('isAdult') is (scope=='restricted')}
+    allowed_remote={int(node['id']) for source,relation,node in raw if relation_allowed(relation,source_items[source],node) and isinstance(node.get('id'),int) and node.get('type')=='ANIME' and node.get('isAdult') is (scope=='restricted')}
     parent.update({identifier:identifier for identifier in allowed_remote if identifier not in parent})
     seen=set()
     for source,relation,node in raw:
         target=node.get('id')
         try:target=int(target)
         except (ValueError,TypeError):continue
-        if relation not in LINKS or node.get('type')!='ANIME' or target not in parent or source not in parent or source==target:continue
+        if not relation_allowed(relation,source_items[source],node) or node.get('type')!='ANIME' or target not in parent or source not in parent or source==target:continue
         if node.get('isAdult') is True and scope=='normal':continue
         key=(source,target,relation)
         if key in seen:continue
@@ -79,6 +94,79 @@ def build_franchises(rows,relations=None,scope='normal'):
         groups.append(LibraryFranchise(name,members,links,scope))
     return groups
 
+
+def build_franchises(rows,relations=None,scope='normal',manual=()):
+    """Combine verified catalog, explicit manual and conservative bundle evidence.
+
+    Presentation only: never changes AniList, local or edition identities.
+    """
+    from .library_integrity import family_title,bundle_key
+    from .organization import local_title
+    decoded=[]
+    for row in rows:
+        item=metadata(row)
+        if (item.get('isAdult') is True)==(scope=='restricted'):decoded.append({**dict(row),'_franchise_item':item})
+    rows=decoded
+    by_local={r['id']:r for r in rows};parent={i:i for i in by_local};labels={};reasons={};edges=[]
+    def root(i):
+        while parent[i]!=i:parent[i]=parent[parent[i]];i=parent[i]
+        return i
+    memberships={i:n for n,g in enumerate(manual) for i in g['ids'] if i in parent}
+    component_owners={i:({memberships[i]} if i in memberships else set()) for i in parent}
+    def join(a,b,why):
+        ra,rb=root(a),root(b)
+        owners=component_owners[ra]|component_owners[rb]
+        if len(owners)>1:return
+        parent[ra]=rb;component_owners[rb]=owners;reasons.setdefault(a,[]).append(why);reasons.setdefault(b,[]).append(why)
+    for n,g in enumerate(manual):
+        ids=[i for i in g['ids'] if i in parent]
+        for i in ids:labels[i]=g['name']
+        for a,b in zip(ids,ids[1:]):join(a,b,'Explicit manual franchise membership')
+    catalogs=_catalog_franchises(rows,relations,scope)
+    catalog_sets={frozenset(g.local_ids):g for g in catalogs}
+    for g in catalogs:
+        edges.extend(g.edges)
+        for a,b in zip(g.local_ids,g.local_ids[1:]):join(a,b,'Verified AniList anime relationship')
+    # A parent explicitly advertising a release bundle plus exact family names
+    # can relate unmatched local releases without inventing a catalog identity.
+    bundles={}
+    for row in rows:
+        key=bundle_key(row) if row.get('root_path') else None
+        if not key:continue
+        family=family_title(row.get('source_folder_name') or row['title'])
+        if key and len(family)>=4:bundles.setdefault((key,family),[]).append(row['id'])
+    for ids in bundles.values():
+        # At least one identified work anchors the bundle. Mere common parent
+        # or common title prefix is never sufficient.
+        if not any(by_local[i].get('anilist_id') for i in ids):continue
+        for a,b in zip(ids,ids[1:]):join(a,b,'Exact title family inside an explicit physical release bundle')
+    components={}
+    for i in parent:components.setdefault(root(i),[]).append(i)
+    result=[]
+    for ids in components.values():
+        if len(ids)<2:continue
+        # Shared AniList IDs alone are physical duplicate review, not a franchise.
+        if not any(reasons.get(i) for i in ids):continue
+        existing=catalog_sets.get(frozenset(ids))
+        if existing and not any(i in labels for i in ids):
+            existing.provenance={i:reasons.get(i,[]) for i in ids};result.append(existing);continue
+        members=[by_local[i] for i in ids]
+        matched=[r for r in members if r.get('anilist_id')]
+        local_edges=[e for e in edges if e[0] in {r['anilist_id'] for r in matched} and e[1] in {r['anilist_id'] for r in matched}]
+        ordered=order_titles(matched,local_edges) if matched else []
+        ordered.extend(sorted([r for r in members if not r.get('anilist_id')],key=lambda r:(r.get('detected_season') or 999,r['id'])))
+        named=next((labels[i] for i in ids if i in labels),None)
+        if named:
+            order={i:n for g in manual if g['name']==named for n,i in enumerate(g['ids'])}
+            ordered.sort(key=lambda r:(order.get(r['id'],999999),r['id']))
+        names=[local_title(r) for r in ordered];common=[]
+        for parts in zip(*(re.findall(r"[\w’'-]+",name) for name in names)):
+            if len({x.casefold() for x in parts})!=1:break
+            common.append(parts[0])
+        name=named or (' '.join(common) if common else names[0])
+        result.append(LibraryFranchise(name,ordered,local_edges,scope,{i:reasons.get(i,[]) for i in ids}))
+    return result
+
 def order_titles(rows,edges):
     # Prefer complete start dates; otherwise follow explicit prequel/sequel order.
     def date(row):
@@ -86,6 +174,7 @@ def order_titles(rows,edges):
         return (value.get('year') or data.get('seasonYear') or 9999,value.get('month') or 1,value.get('day') or 1,row['id'])
     nodes={int(row['anilist_id']) for row in rows};out={i:set() for i in nodes};indegree={i:0 for i in nodes}
     for source,target,relation in edges:
+        if relation not in {'PREQUEL','SEQUEL','PARENT','SIDE_STORY','SPIN_OFF'}:continue
         before,after=(target,source) if relation in {'PREQUEL','PARENT'} else (source,target)
         if after not in out[before]:out[before].add(after);indegree[after]+=1
     keys={i:min(date(row) for row in rows if row['anilist_id']==i) for i in nodes}
@@ -123,7 +212,8 @@ class LibraryFranchiseMixin:
             for row in self.db.logical_anime_list():
                 if self.db.anime_scope(row)==scope:
                     row=dict(row);row['metadata_json']=json.dumps({**metadata(row),'isAdult':scope=='restricted'});rows.append(row)
-            cached={'stamp':stamp,'groups':build_franchises(rows,getattr(self,'_library_relation_data',{}),scope)};self._library_franchise_cache=cached
+            from .library_integrity import manual_groups
+            cached={'stamp':stamp,'groups':build_franchises(rows,getattr(self,'_library_relation_data',{}),scope,manual_groups(self.db,rows))};self._library_franchise_cache=cached
         return cached['groups']
 
     def _load_library_relations(self):
@@ -214,7 +304,7 @@ class LibraryFranchiseMixin:
         by_local={row['id']:row for row in rows}
         if candidate is not None and candidate.scope==scope:
             ordered=[by_local.pop(i) for i in candidate.local_ids if i in by_local]
-            group=LibraryFranchise(candidate.name,ordered+list(by_local.values()),candidate.edges,scope)
+            group=LibraryFranchise(candidate.name,ordered+list(by_local.values()),candidate.edges,scope,candidate.provenance)
         else:
             group=LibraryFranchise('Related library titles',rows,[],scope)
         self.current_view='restricted_library_franchise' if scope=='restricted' else 'library_franchise';self.current_anime_id=None;self.current_library_franchise=(tuple(local_ids),scope);self._set_active_nav('restricted' if scope=='restricted' else 'all')
@@ -226,9 +316,10 @@ class LibraryFranchiseMixin:
         anchor=group.rows[0]['anilist_id']
         for row in group.rows:
             entity=store.resolve('local:'+str(row['id']));card=self._entity_card(entity)
-            relation=franchise_relationship(group.edges,anchor,row['anilist_id'])
+            relation=('First in this group' if row['id']==group.rows[0]['id'] else 'Related') if not anchor or not row['anilist_id'] else franchise_relationship(group.edges,anchor,row['anilist_id'])
             card.status_label.setText(relation)
             card.status_label.setToolTip(f"{relation} · {row['watched_count'] or 0}/{row['episode_count'] or 0} watched")
+            if group.provenance.get(row['id']):card.setToolTip('\n'.join(group.provenance[row['id']]))
             grid.add_card(card)
         remote_nodes={}
         local_anilist={row['anilist_id'] for row in group.rows}

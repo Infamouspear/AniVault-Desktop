@@ -66,9 +66,17 @@ TRAILING_DESCRIPTOR = re.compile(
 )
 GROUP_PREFIX = re.compile(r"^\s*\[([^\]]+)\]\s*")
 SEASON_RE = re.compile(r"(?<![A-Za-z0-9])\(?(?:season|s)\s*0*(\d+)(?:\s*(?:pt|part)\s*0*(\d+))?\)?", re.I)
+ROMAN_SEASONS={'II':2,'III':3,'IV':4,'V':5,'VI':6,'VII':7,'VIII':8,'IX':9}
+
+def ordinal_season(value):
+    ordinal=re.search(r'(?i)\b([1-9])(?:st|nd|rd|th)\s+(?:season|semester)\b',value)
+    if ordinal:return int(ordinal[1]),ordinal.span()
+    roman=re.search(r'(?i)(?:\bseason\s+|\s)(II|III|IV|V|VI|VII|VIII|IX)(?=\s*(?:\((?:second|third|final)\))?\s*(?:\[|$))',value)
+    if roman:return ROMAN_SEASONS[roman[1].upper()],roman.span()
+    return None,None
 EPISODE_PATTERNS = (
     re.compile(r"\bS(\d{1,2})E(\d{1,4})(?:v\d+)?\b", re.I),
-    re.compile(r"\bEpisode\s*0*(\d{1,4})(?:v\d+)?\b", re.I),
+    re.compile(r"\b(?:Episode|Ep)\s*0*(\d{1,4})(?:v\d+)?\b", re.I),
     re.compile(r"(?:^|\s)-\s*0*(\d{1,4})(?:v\d+)?(?:\s|$)", re.I),
 )
 
@@ -153,7 +161,8 @@ def parse_title(folder_name: str, parent_names: tuple[str, ...] = ()) -> ParsedT
 
     raw = PACK_EXTRAS.sub("", raw).rstrip(" +,")
     season_match = SEASON_RE.search(raw)
-    season = int(season_match.group(1)) if season_match else 1
+    ordinal,span=ordinal_season(raw)
+    season = int(season_match.group(1)) if season_match else ordinal or 1
     part = int(season_match.group(2)) if season_match and season_match.group(2) else None
     part_match=re.search(r'\b(?:part|cour|pt)\s*0*(\d+)',raw,re.I)
     if part_match:part=int(part_match.group(1))
@@ -174,6 +183,12 @@ def parse_title(folder_name: str, parent_names: tuple[str, ...] = ()) -> ParsedT
     before_english = raw.split(f"({english})", 1)[0] if english else raw
     alternate = _tidy(before_english)
     title = _tidy(english) if english else alternate
+    if ordinal and span and not english:
+        title=_tidy(raw[:span[0]]+raw[span[1]:])
+    # Complete-season bundles sometimes have a mismatched closing bracket.
+    # These are release descriptors, never part of the show search title.
+    title=re.sub(r'(?i)\s*[([]\s*season\s*\d+\s*\+.*$', '',title).strip(' -')
+    title=PACK_EXTRAS.sub('',title).strip(' +,')
     if not is_meaningful_title(title):
         cleaned_parents = [parse_title(name) for name in parent_names if not is_structural_folder(name)]
         inherited=next((p for p in cleaned_parents if is_meaningful_title(p.title)),None)
@@ -186,19 +201,20 @@ def parse_title(folder_name: str, parent_names: tuple[str, ...] = ()) -> ParsedT
     if not title.strip():
         title = "Unknown Anime"
     hint_raw=re.sub(r'\([^)]*(?:complete|series|s\d+\s*-)[^)]*\)', '', raw, flags=re.I)
+    if season_match and re.search(r'(?i)\+\s*(?:OVA|special|extra)',raw):hint_raw=re.split(r'\+',hint_raw)[0]
     hint='MOVIE' if re.search(r'\bmovies?\b',hint_raw,re.I) else 'OVA' if re.search(r'\b(?:ova|oad)s?\b',hint_raw,re.I) else 'SPECIAL' if re.search(r'\b(?:specials?|sps?)\b',hint_raw,re.I) else None
     from .episode_identity import PICTURE_DRAMA
     if PICTURE_DRAMA.search(raw):hint='PICTURE_DRAMA'
     if hint and is_structural_folder(folder_name) and title!='Unknown Anime':title+=' '+('OVAs' if hint=='OVA' else 'Movies' if hint=='MOVIE' else 'Specials')
     return ParsedTitle(title=title, alternate_title=alternate if english else "",
                        release_group=group, season=season, part=part, year=year,
-                       season_explicit=season_match is not None, format_hint=hint)
+                       season_explicit=season_match is not None or ordinal is not None, format_hint=hint)
 
 
 def filename_title(stem):
     """Release-title evidence before an episode token, not an episode's subtitle."""
     stem=stem.replace('_',' ')
-    cut=re.search(r'(?i)(?:\bS\d+E\d+|\b(?:episode|ep)\s*\d+|(?:\s-\s*|\[)\d{1,4}(?:v\d+)?(?=[\]\s.~-]|$))',stem)
+    cut=re.search(r'(?i)(?:\bS\d+E\d+|\b(?:episode|ep|OVA|OAD)\s*\d+|(?:\s-\s*|\[)\d{1,4}(?:v\d+)?(?=[\]\s.~-]|$))',stem)
     if not cut:return None
     prefix=stem[:cut.start()].strip(' -.')
     if not prefix:return None
@@ -296,8 +312,12 @@ def classify_file(path: Path, release_season: int = 1, *, release_root: Path | N
 
 
 def contains_media(folder: Path) -> bool:
+    """Anime sources require playable video; supporting assets stay with a release.
+
+    Manga image discovery is deliberately independent of this predicate.
+    """
     try:
-        return any(p.is_file() and p.suffix.lower() in VIDEO_EXTS | AUDIO_EXTS | IMAGE_EXTS
+        return any(p.is_file() and p.suffix.lower() in VIDEO_EXTS
                    for p in folder.rglob("*"))
     except OSError:
         return False

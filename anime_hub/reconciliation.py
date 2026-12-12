@@ -75,6 +75,11 @@ def complete(db,root,touched,snapshot):
         if not within(row['root_path'],root):continue
         present=db.connection.execute("SELECT 1 FROM media WHERE anime_id=? AND present=1 AND kind<>'ignore' LIMIT 1",(row['id'],)).fetchone()
         active=int(row['id'] in touched and bool(present))
+        # Historical supporting-asset cards require an explicit repair preview.
+        # Do not silently move their assets or hide them during an ordinary scan.
+        if not active and row['active'] and row['root_path'] in snapshot:
+            stored=db.connection.execute('SELECT path FROM media WHERE anime_id=?',(row['id'],)).fetchall()
+            if stored and not any(Path(m['path']).suffix.lower() in VIDEO_EXTS for m in stored):active=1
         files=[tuple(r) for r in db.connection.execute('SELECT path,file_identity,size_bytes,kind,season,episode FROM media WHERE anime_id=? AND present=1 ORDER BY path',(row['id'],))]
         stamp=hashlib.sha256(json.dumps(files).encode()).hexdigest()
         status=('Changed' if row['source_stamp'] and row['source_stamp']!=stamp else 'Present') if active else 'Container' if row['root_path'] in snapshot else 'Missing'

@@ -25,7 +25,7 @@ def migrate(db):
 
 
 def fingerprint(payload,files):
-    value={**payload,'matching_policy':2,'files':sorted((r['id'],r['path'],r['season'],r['episode'],r['size_bytes'],(r['file_identity'] if 'file_identity' in r.keys() and r['file_identity'] else r['modified']),r['present']) for r in files)}
+    value={**payload,'matching_policy':3,'files':sorted((r['id'],r['path'],r['season'],r['episode'],r['size_bytes'],(r['file_identity'] if 'file_identity' in r.keys() and r['file_identity'] else r['modified']),r['present']) for r in files)}
     return hashlib.sha256(json.dumps(value,sort_keys=True).encode()).hexdigest()
 
 
@@ -94,7 +94,7 @@ def enqueue_existing(db,identifiers=None):
         if not files:continue
         saved=state.source_state(db,row['id']);item=state.safe_json(row['metadata_json'])
         if not isinstance(item,dict):item={}
-        file_entries=db.connection.execute('SELECT f.media_id FROM scan_file_matches f JOIN media m ON m.id=f.media_id WHERE m.anime_id=? AND m.present=1',(row['id'],)).fetchall()
+        file_entries=db.connection.execute("SELECT f.media_id FROM scan_file_matches f JOIN media m ON m.id=f.media_id WHERE m.anime_id=? AND m.present=1 AND f.state<>'Part of parent release'",(row['id'],)).fetchall()
         mixed=bool(file_entries) and saved['format_hint'] in {'MOVIE','OVA','SPECIAL'}
         primary_movie_ids={r['id'] for r in files if r['kind']=='episode' and Path(r['path']).parent==Path(row['root_path'])} if saved['format_hint']=='MOVIE' else set()
         if len(primary_movie_ids)==1:mixed=False

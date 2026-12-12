@@ -30,6 +30,7 @@ class ScannerReview(QDialog):
         note=QLabel('Review uncertain identities without changing your local files or watch progress. Existing links stay in place until you choose a correction.');note.setWordWrap(True);layout.addWidget(note)
         top=QHBoxLayout();self.filter=QComboBox();self.filter.addItems(['Needs attention','All sources']);top.addWidget(self.filter)
         audit=QPushButton('Reevaluate existing links');audit.clicked.connect(self.audit);top.addWidget(audit)
+        repair=QPushButton('Library Health / Repair');repair.clicked.connect(self.repair);top.addWidget(repair)
         export=QPushButton('Export sanitized report');export.setVisible(scope=='normal');export.clicked.connect(self.export);top.addWidget(export);top.addStretch();layout.addLayout(top)
         queue_row=QHBoxLayout();self.queue_status=QLabel();self.queue_status.setWordWrap(True);queue_row.addWidget(self.queue_status,1)
         pause=QPushButton('Pause metadata');pause.clicked.connect(window.pause_metadata_jobs);queue_row.addWidget(pause)
@@ -57,6 +58,11 @@ class ScannerReview(QDialog):
             target=('media:'+str(self.target['media_id'])) if self.target['media_id'] else 'anime:'+str(self.target['anime_id'])
             jobs=self.window.db.connection.execute('SELECT operation,state,outcome FROM metadata_jobs WHERE scope=? AND target=?',(self.scope,target)).fetchall()
             if jobs:self.queue_status.setText(self.queue_status.text()+'\nSelected source: '+' · '.join(r['operation']+' '+r['state']+(' ('+r['outcome'].replace('_',' ')+')' if r['outcome'] else '') for r in jobs))
+
+    def repair(self):
+        if not self.authorized():return
+        from .library_integrity_ui import LibraryRepair
+        dialog=LibraryRepair(self.window,self.scope);dialog.show();self._repair_dialog=dialog
 
     def authorized(self):
         if not isValid(self) or not self.window._organization_allowed(self.scope):return False

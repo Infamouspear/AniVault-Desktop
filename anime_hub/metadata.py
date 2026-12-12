@@ -141,6 +141,9 @@ def search_variants(title: str, alternate_titles: tuple[str, ...] = (), *, seaso
 
 def _season_number(candidate):
     titles=candidate.get('title') or {};values=[*titles.values(),*(candidate.get('synonyms') or [])]
+    from .parser import ordinal_season
+    for value in values:
+        if value and (number:=ordinal_season(str(value))[0]):return number
     for value in values:
         match=re.search(r'\bseason\s*(\d+)|\b(\d+)(?:st|nd|rd|th)\s+season\b',str(value),re.I)
         if match:return int(match.group(1) or match.group(2))
@@ -262,6 +265,8 @@ def evaluate_candidate(search,candidate,season=None,year=None,count=None,alterna
     if not isinstance(candidate.get('id'),int) or not values or candidate.get('type','ANIME')!='ANIME':reasons.append('Invalid or incompatible media identity.')
     resolved=season_context.get(candidate.get('id')) if season_context is not None else _candidate_season(candidate)
     if season and resolved!=season:reasons.append('Catalog season order is unverified.' if resolved is None else 'Conflicting season number.')
+    if not season and resolved and resolved>1 and not any(_normal(value)==_normal(local) for value in values if value for local in (search,*alternates) if local):
+        reasons.append('Later-season qualifier is unsupported by the local title.')
     candidate_parts={int(m.group(1)) for value in values for m in re.finditer(r'\b(?:part|cour)\s*(\d+)',str(value),re.I)}
     implicit_first=part==1 and not candidate_parts and bool(season) and resolved==season and candidate.get('format') in {'TV','TV_SHORT','ONA'}
     if part and candidate_parts!={part} and not implicit_first:reasons.append('Missing or conflicting part/cour identifier.')
