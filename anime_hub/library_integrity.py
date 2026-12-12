@@ -149,8 +149,16 @@ def preview(db,scope='normal'):
 def apply(db,plan,source_ids,owner_choices=None):
     """Apply only selected safe actions, with fresh evidence and an on-disk backup."""
     if db.connection.in_transaction:raise ValueError('Finish other library changes before repairing.')
+    # Reserve the writer before revalidation/backup: scanner, metadata and LAN
+    # writers must not change ownership after the fresh preview was checked.
+    with db.connection:
+        db.connection.execute('BEGIN IMMEDIATE')
+        return _apply_locked(db,plan,set(source_ids),owner_choices)
+
+
+def _apply_locked(db,plan,source_ids,owner_choices):
     fresh=preview(db,plan['scope']);by_id={e['source_id']:e for e in fresh['entries']}
-    chosen=[e for e in plan['entries'] if e['source_id'] in set(source_ids)]
+    chosen=[e for e in plan['entries'] if e['source_id'] in source_ids]
     owner_choices=owner_choices or {}
     if not chosen:return None
     for e in chosen:

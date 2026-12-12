@@ -278,3 +278,23 @@ def test_mixed_scope_legacy_manual_group_name_is_never_exposed(tmp_path):
     assert manual_groups(db,rows)==[]
     assert 'Private group label' not in json.dumps(preview(db))
     db.connection.close()
+
+
+def test_repair_reserves_writer_before_fresh_validation_and_backup(tmp_path,monkeypatch):
+    import sqlite3
+    from anime_hub import library_integrity as integrity
+    db=Database(tmp_path/'vault.db');aid=add(db,files(tmp_path/'Pictures','art.jpg'));plan=preview(db)
+    original=integrity.preview;blocked=[]
+    def validate(database,scope):
+        assert database.connection.in_transaction
+        other=sqlite3.connect(database.path,timeout=.01)
+        try:
+            with pytest.raises(sqlite3.OperationalError,match='locked'):
+                other.execute('UPDATE anime SET active=0 WHERE id=?',(aid,))
+            blocked.append(True)
+        finally:other.close()
+        return original(database,scope)
+    monkeypatch.setattr(integrity,'preview',validate)
+    backup=apply(db,plan,[aid]);assert blocked and backup.is_file() and not db.anime(aid)['active']
+    assert not db.connection.in_transaction
+    db.connection.close()
