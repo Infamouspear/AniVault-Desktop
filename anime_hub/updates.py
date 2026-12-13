@@ -122,11 +122,17 @@ def launch_installer_after_exit(path, expected):
     log_dir = Path(os.environ["LOCALAPPDATA"]) / "AnimeHub" / "update_logs"
     log_dir.mkdir(parents=True, exist_ok=True)
     log_path = log_dir / ("update-" + uuid.uuid4().hex + ".log")
+    ready_path = log_path.with_suffix('.ready.json')
+    token = uuid.uuid4().hex
     script = r"""
 $ErrorActionPreference = 'Stop'
 $restart = $false
 $installLog = $env:ANIVAULT_UPDATE_LOG
 $helperLog = [IO.Path]::ChangeExtension($installLog, 'helper.log')
+$success = $false
+function Write-UpdateLog($text) {
+    ((Get-Date).ToUniversalTime().ToString('o') + ' ' + $text) | Add-Content -LiteralPath $helperLog -Encoding UTF8
+}
 function Invoke-AniVaultInstaller {
     $stream = [IO.File]::OpenRead($env:ANIVAULT_UPDATE_FILE)
     $algorithm = [Security.Cryptography.SHA256]::Create()
@@ -143,9 +149,34 @@ function Invoke-AniVaultInstaller {
         ('/LOG="' + $installLog + '"'),('/DIR="' + $dir + '"')) -WindowStyle Hidden -Wait -PassThru
 }
 try {
+    Write-UpdateLog 'Waiting for graceful application shutdown.'
     $old = Get-Process -Id ([int]$env:ANIVAULT_UPDATE_PID) -ErrorAction SilentlyContinue
-    if ($null -ne $old -and -not $old.WaitForExit(120000)) { throw 'AniVault did not close in time.' }
+    if ($null -ne $old) {
+        if (-not [string]::Equals($old.Path, $env:ANIVAULT_UPDATE_APP, [StringComparison]::OrdinalIgnoreCase)) {
+            throw 'The original application process no longer matches this installation.'
+        }
+        if (-not $old.WaitForExit(30000)) {
+            # Only the originating app can acknowledge that workers and its
+            # database have closed. A hidden window alone is not sufficient.
+            $ack = $null
+            if (Test-Path -LiteralPath $env:ANIVAULT_UPDATE_READY) {
+                $ack = Get-Content -LiteralPath $env:ANIVAULT_UPDATE_READY -Raw | ConvertFrom-Json
+            }
+            $current = Get-Process -Id ([int]$env:ANIVAULT_UPDATE_PID) -ErrorAction SilentlyContinue
+            if ($null -eq $ack -or $ack.ready -ne $true -or
+                $ack.token -ne $env:ANIVAULT_UPDATE_TOKEN -or $ack.pid -ne [int]$env:ANIVAULT_UPDATE_PID -or
+                $null -eq $current -or $current.MainWindowHandle -ne 0 -or
+                -not [string]::Equals($current.Path, $env:ANIVAULT_UPDATE_APP, [StringComparison]::OrdinalIgnoreCase) -or
+                $current.StartTime -ne $old.StartTime) {
+                throw 'AniVault did not close in time; safe shutdown was not confirmed. Close AniVault and retry.'
+            }
+            Write-UpdateLog 'Application confirmed saved state; recovering its leftover windowless process.'
+            Stop-Process -Id $current.Id -Force -ErrorAction Stop
+            if (-not $old.WaitForExit(10000)) { throw 'The saved application process could not exit.' }
+        }
+    }
     $restart = $true
+    Write-UpdateLog 'Application exited. Starting verified installer.'
     $dir = Split-Path -Parent $env:ANIVAULT_UPDATE_APP
     $setup = Invoke-AniVaultInstaller
     if ($setup.ExitCode -eq 5) {
@@ -166,14 +197,19 @@ try {
         }
     }
     if ($setup.ExitCode -ne 0) { throw ('Installer exit code: ' + $setup.ExitCode) }
+    $success = $true
+    Write-UpdateLog 'Installation completed successfully.'
 } catch {
-    $message = $_.Exception.Message + [Environment]::NewLine + 'Installer log: ' + $installLog
-    $message | Set-Content -LiteralPath $helperLog -Encoding UTF8
+    $message = $_.Exception.Message + [Environment]::NewLine + 'Update log: ' + $helperLog + [Environment]::NewLine + 'Verified installer retained: ' + $env:ANIVAULT_UPDATE_FILE
+    Write-UpdateLog $message
     Add-Type -AssemblyName System.Windows.Forms
     [void][Windows.Forms.MessageBox]::Show($message,'AniVault update failed')
 } finally {
-    Remove-Item -LiteralPath $env:ANIVAULT_UPDATE_FILE -Force -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath (Split-Path -Parent $env:ANIVAULT_UPDATE_FILE) -ErrorAction SilentlyContinue
+    if ($success) {
+        Remove-Item -LiteralPath $env:ANIVAULT_UPDATE_FILE -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath (Split-Path -Parent $env:ANIVAULT_UPDATE_FILE) -ErrorAction SilentlyContinue
+    }
+    Remove-Item -LiteralPath $env:ANIVAULT_UPDATE_READY -Force -ErrorAction SilentlyContinue
     if ($restart -and (Test-Path -LiteralPath $env:ANIVAULT_UPDATE_APP)) {
         $env:PYINSTALLER_RESET_ENVIRONMENT = "1"
         Start-Process -FilePath $env:ANIVAULT_UPDATE_APP -WorkingDirectory (Split-Path -Parent $env:ANIVAULT_UPDATE_APP)
@@ -183,10 +219,20 @@ try {
     encoded = base64.b64encode(script.encode("utf-16le")).decode("ascii")
     env = dict(os.environ, ANIVAULT_UPDATE_PID=str(os.getpid()),
                ANIVAULT_UPDATE_APP=sys.executable, ANIVAULT_UPDATE_FILE=str(path),
-               ANIVAULT_UPDATE_HASH=expected, ANIVAULT_UPDATE_LOG=str(log_path))
+               ANIVAULT_UPDATE_HASH=expected, ANIVAULT_UPDATE_LOG=str(log_path),
+               ANIVAULT_UPDATE_READY=str(ready_path), ANIVAULT_UPDATE_TOKEN=token)
     # Windows PowerShell must resolve its own modules even when the app was
     # launched from PowerShell 7, which has a different module search path.
     env.pop("PSModulePath", None)
     powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
     subprocess.Popen([str(powershell), "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
                      env=env, creationflags=subprocess.CREATE_NO_WINDOW)
+    return {'path':str(ready_path),'pid':os.getpid(),'token':token}
+
+
+def acknowledge_shutdown(ticket):
+    """Written only after local workers stopped and the profile DB closed."""
+    from pathlib import Path
+    target=Path(ticket['path']);temporary=target.with_suffix('.tmp')
+    temporary.write_text(json.dumps({'ready':True,'pid':ticket['pid'],'token':ticket['token']}),encoding='utf-8')
+    temporary.replace(target)

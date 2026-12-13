@@ -250,6 +250,7 @@ class DiscoverQueueWorker(QObject):
         while True:
             try:self._jobs.get_nowait()
             except queue.Empty:break
+        self._jobs.put((0,next(self._sequence),None,None))
     def wait(self,timeout=3000):
         if self._thread: self._thread.join(max(0,timeout)/1000)
     def run(self):
@@ -749,6 +750,7 @@ class StatusCountLabel(QLabel):
 from .airing_updates_ui import AiringUpdatesMixin
 
 class Window(MetadataQueueMixin,ScannerReviewMixin,AiringUpdatesMixin,HubMixin,LibraryFranchiseMixin,PolishMixin,DownloadsMixin,RelatedMixin,OrganizationMixin,MangaLibraryMixin,QMainWindow):
+    shutdown_ready=Signal()
     anilist_progress_updated=Signal(int,int,str)
     requests_changed=Signal()
     personal_rating_changed=Signal()
@@ -2967,7 +2969,7 @@ class Window(MetadataQueueMixin,ScannerReviewMixin,AiringUpdatesMixin,HubMixin,L
                 result=pending.pop().result()
                 if installing[0]:
                     try:
-                        launch_installer_after_exit(result,available[0][3])
+                        self._update_handoff=launch_installer_after_exit(result,available[0][3])
                     except (OSError,ValueError):
                         from shutil import rmtree
                         rmtree(result.parent,ignore_errors=True)
@@ -3155,8 +3157,9 @@ class Window(MetadataQueueMixin,ScannerReviewMixin,AiringUpdatesMixin,HubMixin,L
             if self.metadata_worker:self.metadata_worker.stop()
             self._discover_queue_worker.stop();self._discover_queue_handlers.clear()
             for reply in self._network.findChildren(QNetworkReply):reply.abort()
-            self._shutdown_workers=list({worker for worker in [self.scan_worker,self.metadata_worker,self.anilist_worker,self.airing_page_worker,*self._discover_workers,*self.playback_monitors] if worker is not None and isValid(worker) and worker.isRunning()})
-            for worker in self._shutdown_workers:worker.requestInterruption()
+            self._shutdown_workers=list({worker for worker in [self.scan_worker,self.metadata_worker,self.anilist_worker,self.airing_page_worker,self._discover_queue_worker,*self._discover_workers,*self.playback_monitors] if worker is not None and isValid(worker) and worker.isRunning()})
+            for worker in self._shutdown_workers:
+                if hasattr(worker,'requestInterruption'):worker.requestInterruption()
             _append_playback_log(f'Shutdown requested qt_workers={len(self._shutdown_workers)}')
         if any(isValid(worker) and worker.isRunning() for worker in self._shutdown_workers):
             event.ignore();self.hide()
@@ -3175,6 +3178,11 @@ class Window(MetadataQueueMixin,ScannerReviewMixin,AiringUpdatesMixin,HubMixin,L
         if QApplication.instance() is not None:QApplication.instance().removeEventFilter(self)
         self.db.connection.close()
         _append_playback_log(f'Shutdown elapsed_ms={(time.perf_counter()-self._shutdown_started)*1000:.0f} blocking_waits=0')
+        if getattr(self,'_update_handoff',None):
+            from .updates import acknowledge_shutdown
+            try:acknowledge_shutdown(self._update_handoff)
+            except OSError as exc:_append_playback_log(f'UpdateShutdown acknowledgement_failed={type(exc).__name__}')
+        self.shutdown_ready.emit()
 
     def play(self,path,media_id=None,anime_id=None):
         if anime_id is not None and self.db.editions.group(anime_id):
@@ -3407,7 +3415,7 @@ def run():
     enabled,duration=splash_preferences(APP_DIR/'anime_hub.db')
     transition=StartupTransition(app,enabled,duration)
     try:
-        window=Window();transition.ready(window)
+        window=Window();window.shutdown_ready.connect(app.quit);transition.ready(window)
     except Exception as exc:
         transition.abort()
         _append_playback_log(f"StartupFailure exception={type(exc).__name__} message={exc} data_preserved=true")
